@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from uuid import uuid4
@@ -19,8 +19,9 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 
 from app.db.base import Base
 
@@ -70,7 +71,9 @@ def enum_column(enum_type: type[StrEnum], name: str) -> SAEnum:
 class User(Base):
     __tablename__ = "users"
     __table_args__ = (
-        CheckConstraint("budget >= 0", name="ck_users_budget_nonnegative"),
+        CheckConstraint(
+            "default_budget >= 0", name="ck_users_budget_nonnegative"
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -84,7 +87,10 @@ class User(Base):
         enum_column(Diet, "diet"), default=Diet.veg, nullable=False
     )
     allergens: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
-    budget: Mapped[int] = mapped_column(Integer, default=500, nullable=False)
+    default_budget: Mapped[int] = mapped_column(
+        "default_budget", Integer, default=500, nullable=False
+    )
+    budget = synonym("default_budget")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -93,6 +99,9 @@ class User(Base):
         back_populates="user", cascade="all, delete-orphan"
     )
     orders: Mapped[list[Order]] = relationship(back_populates="user")
+    confirmations: Mapped[list[OrderConfirmation]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class Restaurant(Base):
@@ -150,6 +159,13 @@ class Cart(Base):
     __tablename__ = "carts"
     __table_args__ = (
         Index("ix_carts_user_status", "user_id", "status"),
+        Index(
+            "uq_carts_one_active_per_user",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active'"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
@@ -215,6 +231,7 @@ class OrderConfirmation(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     cart: Mapped[Cart] = relationship(back_populates="confirmations")
+    user: Mapped[User] = relationship(back_populates="confirmations")
 
 
 class Order(Base):

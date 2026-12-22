@@ -21,3 +21,19 @@ do not duplicate records. Tests can be run with:
 ```powershell
 uv run python -m pytest
 ```
+
+## Commerce REST API
+
+Run the local API from `backend/` with `uv run backend`. It listens on
+`http://127.0.0.1:8000`. The catalog endpoints are `GET /api/restaurants` and
+`GET /api/restaurants/{restaurant_id}/menu`. Cart and order endpoints are
+`GET /api/cart`, `POST /api/cart/items`, `DELETE /api/cart/items/{dish_id}`,
+`POST /api/cart/preview`, `POST /api/orders`, `GET /api/orders/{order_id}`,
+`POST /api/orders/{order_id}/cancel`, and
+`POST /api/orders/{order_id}/simulate-next`.
+
+Until Phase 3 adds account authentication, local cart/order requests identify
+their user with an `X-User-ID` header. This development-only identity header is
+not authentication and must not be exposed to untrusted clients. The order
+simulator advances an owned order by one lifecycle state per call to
+`simulate-next`.

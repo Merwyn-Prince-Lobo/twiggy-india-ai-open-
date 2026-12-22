@@ -1,0 +1,233 @@
+from collections.abc import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from app.db.database import get_session, init_db
+from app.db.models import Diet, Dish, OrderConfirmation, Restaurant, User, VegType
+from app.main import create_app
+from app.db.seed import seed_database
+from app.services.commerce import (
+    add_to_cart,
+    advance_order_status,
+    cancel_order,
+    place_order,
+    preview_order,
+    remove_from_cart,
+    search_restaurants,
+    track_order,
+    view_cart,
+)
+from app.services.errors import ConflictError, NotFoundError, ServiceError
+
+
+@pytest.fixture
+def session() -> Iterator[Session]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(engine)
+    with Session(engine) as test_session:
+        seed_database(test_session)
+        test_session.flush()
+        yield test_session
+    engine.dispose()
+
+
+def _new_user(session: Session, **values: object) -> User:
+    user = User(**values)
+    session.add(user)
+    session.flush()
+    return user
+
+
+def test_add_cart_checks_allergens_and_diet(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg, allergens=["PEANUT"])
+    peanut_dish = next(
+        (
+            dish
+            for dish in session.scalars(
+                select(Dish).where(Dish.veg_type == VegType.veg)
+            )
+            if "peanut" in dish.allergens
+        ),
+        None,
+    )
+    assert peanut_dish is not None
+    assert peanut_dish.restaurant.is_open
+    with pytest.raises(ServiceError, match="allergen"):
+        add_to_cart(session, user.id, peanut_dish.id)
+
+    nonveg_user = _new_user(session, diet=Diet.veg)
+    with pytest.raises(ServiceError, match="vegetarian diet"):
+        add_to_cart(session, nonveg_user.id, "D0002")
+
+
+def test_confirmation_is_voided_after_cart_changes(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id)
+    add_to_cart(session, user.id, "D0005")
+
+    confirmation = session.get(OrderConfirmation, preview["confirmation_id"])
+    assert confirmation is not None
+    assert confirmation.used_at is not None
+    with pytest.raises(ConflictError, match="already been used"):
+        place_order(session, user.id, preview["confirmation_id"])
+
+
+def test_removing_cart_item_voids_preview(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id)
+
+    cart = remove_from_cart(session, user.id, "D0001")
+    assert cart["items"] == []
+    confirmation = session.get(OrderConfirmation, preview["confirmation_id"])
+    assert confirmation is not None
+    assert confirmation.used_at is not None
+
+
+def test_preview_and_place_recheck_user_diet_and_confirmation_is_single_use(
+    session: Session,
+) -> None:
+    user = _new_user(session, diet=Diet.nonveg)
+    add_to_cart(session, user.id, "D0002")
+
+    user.diet = Diet.veg
+    with pytest.raises(ServiceError, match="vegetarian diet"):
+        preview_order(session, user.id)
+
+    user.diet = Diet.nonveg
+    preview = preview_order(session, user.id)
+    user.diet = Diet.veg
+    with pytest.raises(ServiceError, match="vegetarian diet"):
+        place_order(session, user.id, preview["confirmation_id"])
+
+    user.diet = Diet.nonveg
+    order = place_order(session, user.id, preview["confirmation_id"])
+    assert order["status"] == "PLACED"
+    with pytest.raises(ConflictError, match="invalid for this user or cart"):
+        place_order(session, user.id, preview["confirmation_id"])
+
+
+def test_expired_confirmation_cannot_place_order(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id, confirmation_ttl_seconds=-1)
+
+    with pytest.raises(ConflictError, match="expired"):
+        place_order(session, user.id, preview["confirmation_id"])
+
+
+def test_place_rechecks_restaurant_open_status(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id)
+    restaurant = session.get(Restaurant, "R001")
+    assert restaurant is not None
+    restaurant.is_open = False
+
+    with pytest.raises(ConflictError, match="closed"):
+        place_order(session, user.id, preview["confirmation_id"])
+
+
+def test_closed_restaurants_cannot_add_to_cart(session: Session) -> None:
+    closed_dish = session.scalar(
+        select(Dish)
+        .join(Restaurant)
+        .where(Restaurant.is_open.is_(False))
+        .limit(1)
+    )
+    assert closed_dish is not None
+    user = _new_user(session, diet=Diet.nonveg)
+
+    with pytest.raises(ConflictError, match="closed"):
+        add_to_cart(session, user.id, closed_dish.id)
+
+
+def test_order_operations_are_scoped_to_the_owner(session: Session) -> None:
+    owner = _new_user(session, diet=Diet.veg)
+    other_user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, owner.id, "D0001")
+    preview = preview_order(session, owner.id)
+    order = place_order(session, owner.id, preview["confirmation_id"])
+
+    with pytest.raises(NotFoundError):
+        track_order(session, other_user.id, order["id"])
+    assert track_order(session, owner.id, order["id"])["status"] == "PLACED"
+    assert (
+        advance_order_status(session, owner.id, order["id"])["status"] == "ACCEPTED"
+    )
+    assert cancel_order(session, owner.id, order["id"])["status"] == "CANCELLED"
+
+
+def test_restaurant_search_uses_dish_and_distance_filters(session: Session) -> None:
+    restaurant = session.get(Restaurant, "R001")
+    assert restaurant is not None
+    results = search_restaurants(
+        session,
+        city="bengaluru",
+        veg_type=VegType.veg,
+        max_price=400,
+        latitude=12.9716,
+        longitude=77.5946,
+    )
+
+    selected = next(result for result in results if result["id"] == "R001")
+    assert selected["delivery_eta_minutes"] is not None
+    assert selected["delivery_eta_minutes"] >= 10
+    with pytest.raises(ServiceError, match="coordinates"):
+        search_restaurants(session, max_delivery_eta=30)
+
+
+def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> None:
+    app = create_app()
+
+    def override_session() -> Iterator[Session]:
+        yield session
+
+    app.dependency_overrides[get_session] = override_session
+    with TestClient(app) as client:
+        response = client.get("/api/restaurants", params={"city": "Bengaluru"})
+        assert response.status_code == 200
+        assert response.json()[0]["id"] == "R001"
+
+        user = _new_user(session, diet=Diet.veg)
+        headers = {"X-User-ID": user.id}
+        add_response = client.post(
+            "/api/cart/items",
+            headers=headers,
+            json={"dish_id": "D0001", "quantity": 2},
+        )
+        assert add_response.status_code == 200
+        assert add_response.json()["subtotal"] == 686
+
+        preview_response = client.post("/api/cart/preview", headers=headers)
+        assert preview_response.status_code == 200
+        confirmation_id = preview_response.json()["confirmation_id"]
+
+        order_response = client.post(
+            "/api/orders",
+            headers=headers,
+            json={"confirmation_id": confirmation_id},
+        )
+        assert order_response.status_code == 200
+        order_id = order_response.json()["id"]
+        assert order_response.json()["status"] == "PLACED"
+
+        advance_response = client.post(
+            f"/api/orders/{order_id}/simulate-next", headers=headers
+        )
+        assert advance_response.status_code == 200
+        assert advance_response.json()["status"] == "ACCEPTED"
+
+        missing_user = client.get("/api/cart", headers={"X-User-ID": "missing"})
+        assert missing_user.status_code == 404
+        assert missing_user.json() == {"detail": "User not found"}
+    app.dependency_overrides.clear()

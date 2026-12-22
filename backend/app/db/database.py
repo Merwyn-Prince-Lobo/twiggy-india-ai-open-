@@ -31,5 +31,5 @@ def init_db(target_engine: Engine = engine) -> None:
 
 
 def get_session() -> Generator[Session, None, None]:
-    with SessionLocal() as session:
+    with SessionLocal.begin() as session:
         yield session
