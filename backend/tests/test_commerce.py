@@ -19,9 +19,9 @@ from app.services.commerce import (
     remove_from_cart,
     search_restaurants,
     track_order,
-    view_cart,
 )
 from app.services.errors import ConflictError, NotFoundError, ServiceError
+from app.services.auth import issue_access_token
 
 
 @pytest.fixture
@@ -193,13 +193,13 @@ def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> N
         yield session
 
     app.dependency_overrides[get_session] = override_session
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.get("/api/restaurants", params={"city": "Bengaluru"})
         assert response.status_code == 200
         assert response.json()[0]["id"] == "R001"
 
         user = _new_user(session, diet=Diet.veg)
-        headers = {"X-User-ID": user.id}
+        headers = {"Authorization": f"Bearer {issue_access_token(user.id)}"}
         add_response = client.post(
             "/api/cart/items",
             headers=headers,
@@ -227,7 +227,9 @@ def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> N
         assert advance_response.status_code == 200
         assert advance_response.json()["status"] == "ACCEPTED"
 
-        missing_user = client.get("/api/cart", headers={"X-User-ID": "missing"})
-        assert missing_user.status_code == 404
-        assert missing_user.json() == {"detail": "User not found"}
+        missing_user = client.get(
+            "/api/cart", headers={"Authorization": "Bearer invalid"}
+        )
+        assert missing_user.status_code == 401
+        assert missing_user.json() == {"detail": "Invalid or expired bearer token"}
     app.dependency_overrides.clear()

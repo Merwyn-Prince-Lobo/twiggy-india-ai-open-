@@ -32,8 +32,26 @@ Run the local API from `backend/` with `uv run backend`. It listens on
 `POST /api/orders/{order_id}/cancel`, and
 `POST /api/orders/{order_id}/simulate-next`.
 
-Until Phase 3 adds account authentication, local cart/order requests identify
-their user with an `X-User-ID` header. This development-only identity header is
-not authentication and must not be exposed to untrusted clients. The order
-simulator advances an owned order by one lifecycle state per call to
-`simulate-next`.
+All private REST endpoints require `Authorization: Bearer <token>`. Sign up at
+`POST /api/auth/signup` and log in at `POST /api/auth/login`; both return a
+`token`. The test-token endpoint accepts exactly this profile shape and creates
+a fresh user:
+
+```json
+{
+  "diet": "veg",
+  "allergens": [],
+  "city": "Bengaluru",
+  "budget": 500
+}
+```
+
+Send it to `POST /api/eval/token`; the response is `{"token":"..."}`. Use that
+token as the bearer token for REST and the MCP endpoint at `/mcp`. The MCP
+server exposes `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`,
+`preview_order`, `place_order`, `track_order`, and `cancel_order`.
+
+Configure `JWT_SECRET` to a high-entropy value for a persistent deployment.
+When unset, the process uses an ephemeral random key, so tokens stop working
+after a restart. The order simulator advances an owned order by one lifecycle
+state per call to `simulate-next`.

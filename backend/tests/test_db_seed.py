@@ -6,7 +6,7 @@ from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.orm import Session
 
 from app.db.database import create_database_engine, init_db
-from app.db.models import Cart, Diet, Dish, Order, OrderConfirmation, Restaurant, User
+from app.db.models import Diet, Dish, Restaurant, User
 from app.db.seed import DEFAULT_DATA_DIR, seed_database
 
 

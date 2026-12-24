@@ -33,8 +33,17 @@ class DishResponse(BaseModel):
     rating: float
 
 
+class MenuRestaurantResponse(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    description: str
+    is_open: bool
+
+
 class RestaurantMenuResponse(BaseModel):
-    restaurant: dict[str, str | bool]
+    restaurant: MenuRestaurantResponse
     dishes: list[DishResponse]
 
 
@@ -68,6 +77,34 @@ class OrderPreviewResponse(CartResponse):
 
 class PlaceOrderRequest(BaseModel):
     confirmation_id: str
+
+
+class TokenResponse(BaseModel):
+    token: str
+
+
+class EvalTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    diet: Diet
+    allergens: list[str]
+    city: str = Field(min_length=1)
+    budget: int = Field(ge=0)
+
+
+class UserRegistrationRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=8, max_length=1024)
+    address: str | None = None
+    city: str | None = None
+    diet: Diet = Diet.veg
+    allergens: list[str] = Field(default_factory=list)
+    default_budget: int = Field(default=500, ge=0)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=320)
+    password: str = Field(min_length=1, max_length=1024)
 
 
 class OrderItemResponse(BaseModel):

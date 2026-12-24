@@ -1,0 +1,70 @@
+from fastapi import APIRouter
+
+from app.api.dependencies import CurrentUser, DbSession
+from app.api.schemas import (
+    EvalTokenRequest,
+    LoginRequest,
+    TokenResponse,
+    UserProfileResponse,
+    UserRegistrationRequest,
+)
+from app.services import auth
+
+router = APIRouter(prefix="/api")
+
+
+@router.post("/eval/token", response_model=TokenResponse)
+def create_eval_token_endpoint(
+    profile: EvalTokenRequest, session: DbSession
+) -> TokenResponse:
+    return TokenResponse(
+        token=auth.create_eval_token(
+            session,
+            diet=profile.diet,
+            allergens=profile.allergens,
+            city=profile.city,
+            budget=profile.budget,
+        )
+    )
+
+
+@router.post("/auth/signup", response_model=TokenResponse)
+def register_endpoint(
+    payload: UserRegistrationRequest, session: DbSession
+) -> TokenResponse:
+    return TokenResponse(
+        token=auth.register_user(
+            session,
+            email=payload.email,
+            password=payload.password,
+            address=payload.address,
+            city=payload.city,
+            diet=payload.diet,
+            allergens=payload.allergens,
+            default_budget=payload.default_budget,
+        )
+    )
+
+
+@router.post("/auth/login", response_model=TokenResponse)
+def login_endpoint(payload: LoginRequest, session: DbSession) -> TokenResponse:
+    return TokenResponse(
+        token=auth.login_user(
+            session,
+            email=payload.email,
+            password=payload.password,
+        )
+    )
+
+
+@router.get("/profile", response_model=UserProfileResponse)
+def get_profile_endpoint(user: CurrentUser) -> UserProfileResponse:
+    return UserProfileResponse(
+        id=user.id,
+        email=user.email,
+        address=user.address,
+        city=user.city,
+        diet=user.diet,
+        allergens=user.allergens,
+        default_budget=user.default_budget,
+    )
