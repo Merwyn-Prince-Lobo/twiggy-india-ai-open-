@@ -49,5 +49,28 @@ Next: Phase 3 — auth and MCP.
   private profile access, MCP auth, and cross-user cart/order isolation.
 
 Verification: `uv run python -m pytest` from `backend/` (22 tests passed).
+Live smoke check: Uvicorn started against a fresh local SQLite database;
+`POST /api/eval/token` and authenticated `GET /api/profile` both returned 200.
+MCP Inspector is running at `http://127.0.0.1:6274`; authenticated tool
+connection remains a manual check.
 
 Next: Phase 4 — Genie backend and web UI.
+
+## Phase 4: Genie backend and web UI (in progress)
+
+- Selected Gemini; added `LLM_API_KEY` and configurable `LLM_MODEL` support.
+- Added a streaming Genie API that forwards authenticated MCP calls to `/mcp`
+  with the logged-in user's bearer token; restaurant descriptions are removed
+  from tool results before they reach the model.
+- Added persisted conversations, profile editing, and order approval steps.
+  Services require the first preview confirmation and a separate second
+  confirmation for totals over ₹2,000, including for MCP clients.
+- Scaffolded the Next.js app with sign-up/login, profile, chat activity, and
+  cart UI. Setup documentation and UI validation are not finished.
+
+Verification so far: targeted backend tests (20 passed), including fake-LLM
+confirmation checks. `npm run lint` currently reports two navigation errors in
+`web/src/app/page.tsx` (use Next.js `Link` instead of `<a>`).
+
+Next: complete Phase 4; fix lint, run the frontend build and full backend tests,
+document setup/run steps, and then verify the live MCP tool flow.

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.db.models import Diet, VegType
 
@@ -79,6 +79,23 @@ class PlaceOrderRequest(BaseModel):
     confirmation_id: str
 
 
+class OrderConfirmationRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1)
+
+
+class OrderApprovalResponse(BaseModel):
+    confirmation_id: str
+    subtotal: int
+    requires_high_value_confirmation: bool
+    user_confirmed: bool
+    high_value_confirmed: bool
+
+
+class GenieChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = None
+
+
 class TokenResponse(BaseModel):
     token: str
 
@@ -137,3 +154,22 @@ class UserProfileResponse(BaseModel):
     diet: Diet
     allergens: list[str]
     default_budget: int
+
+
+class UserProfileUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    address: str | None = None
+    city: str | None = None
+    diet: Diet | None = None
+    allergens: list[str] | None = None
+    default_budget: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def require_update_fields(self) -> UserProfileUpdateRequest:
+        if not self.model_fields_set:
+            raise ValueError("At least one profile field must be provided")
+        for field in ("diet", "allergens", "default_budget"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        return self

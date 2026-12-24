@@ -4,6 +4,8 @@ from app.api.dependencies import CurrentUser, DbSession
 from app.api.schemas import (
     CartItemRequest,
     CartResponse,
+    OrderApprovalResponse,
+    OrderConfirmationRequest,
     OrderPreviewResponse,
     OrderResponse,
     PlaceOrderRequest,
@@ -90,6 +92,26 @@ def place_order_endpoint(
     session: DbSession,
 ) -> OrderResponse:
     return commerce.place_order(session, user.id, payload.confirmation_id)
+
+
+@router.post("/orders/confirm", response_model=OrderApprovalResponse)
+def confirm_order_endpoint(
+    payload: OrderConfirmationRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> OrderApprovalResponse:
+    return commerce.confirm_order(session, user.id, payload.confirmation_id)
+
+
+@router.post("/orders/confirm-high-value", response_model=OrderApprovalResponse)
+def confirm_high_value_order_endpoint(
+    payload: OrderConfirmationRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> OrderApprovalResponse:
+    return commerce.confirm_high_value_order(
+        session, user.id, payload.confirmation_id
+    )
 
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)

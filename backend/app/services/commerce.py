@@ -16,6 +16,7 @@ from app.db.models import (
     Diet,
     Dish,
     Order,
+    OrderApproval,
     OrderConfirmation,
     OrderItem,
     OrderStatus,
@@ -33,6 +34,7 @@ ORDER_PROGRESS = (
     OrderStatus.delivered,
 )
 AVERAGE_TRAVEL_SPEED_KMH = 20
+HIGH_VALUE_ORDER_THRESHOLD = 2000
 
 
 def _get_user(session: Session, user_id: str) -> User:
@@ -343,9 +345,9 @@ def preview_order(
     }
 
 
-def place_order(
+def _validated_order_confirmation(
     session: Session, user_id: str, confirmation_id: str
-) -> dict[str, Any]:
+) -> tuple[User, Cart, OrderConfirmation, Restaurant, int]:
     user = _get_user(session, user_id)
     cart = _get_active_cart(session, user_id)
     confirmation = session.scalar(
@@ -370,6 +372,73 @@ def place_order(
     if confirmation.cart_hash != cart_hash:
         raise ConflictError("Cart changed after preview; preview it again")
 
+    return user, cart, confirmation, restaurant, _cart_subtotal(cart)
+
+
+def _approval_response(
+    confirmation_id: str, subtotal: int, approval: OrderApproval
+) -> dict[str, Any]:
+    return {
+        "confirmation_id": confirmation_id,
+        "subtotal": subtotal,
+        "requires_high_value_confirmation": subtotal > HIGH_VALUE_ORDER_THRESHOLD,
+        "user_confirmed": approval.user_confirmed_at is not None,
+        "high_value_confirmed": approval.high_value_confirmed_at is not None,
+    }
+
+
+def confirm_order(
+    session: Session, user_id: str, confirmation_id: str
+) -> dict[str, Any]:
+    _, _, confirmation, _, subtotal = _validated_order_confirmation(
+        session, user_id, confirmation_id
+    )
+    approval = session.get(OrderApproval, confirmation.id)
+    if approval is None:
+        approval = OrderApproval(confirmation_id=confirmation.id)
+        session.add(approval)
+    if approval.user_confirmed_at is None:
+        approval.user_confirmed_at = datetime.now(timezone.utc)
+    session.flush()
+    return _approval_response(confirmation.id, subtotal, approval)
+
+
+def confirm_high_value_order(
+    session: Session, user_id: str, confirmation_id: str
+) -> dict[str, Any]:
+    _, _, confirmation, _, subtotal = _validated_order_confirmation(
+        session, user_id, confirmation_id
+    )
+    if subtotal <= HIGH_VALUE_ORDER_THRESHOLD:
+        raise ConflictError(
+            "A second confirmation is only required for orders over ₹2,000"
+        )
+    approval = session.get(OrderApproval, confirmation.id)
+    if approval is None or approval.user_confirmed_at is None:
+        raise ConflictError("Confirm the order preview before the second confirmation")
+    if approval.high_value_confirmed_at is None:
+        approval.high_value_confirmed_at = datetime.now(timezone.utc)
+    session.flush()
+    return _approval_response(confirmation.id, subtotal, approval)
+
+
+def place_order(
+    session: Session, user_id: str, confirmation_id: str
+) -> dict[str, Any]:
+    user, cart, confirmation, restaurant, subtotal = _validated_order_confirmation(
+        session, user_id, confirmation_id
+    )
+    approval = session.get(OrderApproval, confirmation.id)
+    if approval is None or approval.user_confirmed_at is None:
+        raise ConflictError("Explicit user confirmation is required")
+    if (
+        subtotal > HIGH_VALUE_ORDER_THRESHOLD
+        and approval.high_value_confirmed_at is None
+    ):
+        raise ConflictError("A second confirmation is required for orders over ₹2,000")
+
+    cart_hash = _cart_hash(cart)
+    now = datetime.now(timezone.utc)
     consumed = session.execute(
         update(OrderConfirmation)
         .where(
@@ -386,7 +455,6 @@ def place_order(
     if consumed.rowcount != 1:
         raise ConflictError("Confirmation has expired or has already been used")
 
-    subtotal = _cart_subtotal(cart)
     order = Order(
         user_id=user_id,
         cart_id=cart.id,

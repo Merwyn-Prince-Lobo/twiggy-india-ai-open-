@@ -120,11 +120,29 @@ def preview_order() -> OrderPreviewResponse:
 def place_order(
     confirmation_id: Annotated[str, Field(min_length=1)],
 ) -> OrderResponse:
-    """Place an order only with an unexpired, single-use preview confirmation id."""
+    """Place an order after the required order and high-value confirmations."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
         result = commerce.place_order(session, user_id, confirmation_id)
     return OrderResponse.model_validate(result)
+
+
+def confirm_order(
+    confirmation_id: Annotated[str, Field(min_length=1)],
+) -> dict[str, object]:
+    """Record the user's first confirmation after reviewing an order preview."""
+    user_id = _current_user_id()
+    with SessionLocal.begin() as session:
+        return commerce.confirm_order(session, user_id, confirmation_id)
+
+
+def confirm_high_value_order(
+    confirmation_id: Annotated[str, Field(min_length=1)],
+) -> dict[str, object]:
+    """Record the separate second confirmation for orders over ₹2,000."""
+    user_id = _current_user_id()
+    with SessionLocal.begin() as session:
+        return commerce.confirm_high_value_order(session, user_id, confirmation_id)
 
 
 def track_order(order_id: Annotated[str, Field(min_length=1)]) -> OrderResponse:
@@ -162,6 +180,8 @@ def create_mcp_server() -> MCPServer:
         add_to_cart,
         view_cart,
         preview_order,
+        confirm_order,
+        confirm_high_value_order,
         place_order,
         track_order,
         cancel_order,

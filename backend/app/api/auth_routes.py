@@ -7,6 +7,7 @@ from app.api.schemas import (
     TokenResponse,
     UserProfileResponse,
     UserRegistrationRequest,
+    UserProfileUpdateRequest,
 )
 from app.services import auth
 
@@ -59,6 +60,26 @@ def login_endpoint(payload: LoginRequest, session: DbSession) -> TokenResponse:
 
 @router.get("/profile", response_model=UserProfileResponse)
 def get_profile_endpoint(user: CurrentUser) -> UserProfileResponse:
+    return UserProfileResponse(
+        id=user.id,
+        email=user.email,
+        address=user.address,
+        city=user.city,
+        diet=user.diet,
+        allergens=user.allergens,
+        default_budget=user.default_budget,
+    )
+
+
+@router.patch("/profile", response_model=UserProfileResponse)
+def update_profile_endpoint(
+    payload: UserProfileUpdateRequest,
+    user: CurrentUser,
+    session: DbSession,
+) -> UserProfileResponse:
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(user, field, value)
+    session.flush()
     return UserProfileResponse(
         id=user.id,
         email=user.email,

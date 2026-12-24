@@ -20,6 +20,7 @@ from app.services.auth import (
 )
 from app.services.commerce import (
     add_to_cart,
+    confirm_order,
     place_order,
     preview_order,
     track_order,
@@ -110,6 +111,8 @@ def test_mcp_verifies_bearer_and_publishes_typed_tools(
         "add_to_cart",
         "view_cart",
         "preview_order",
+        "confirm_order",
+        "confirm_high_value_order",
         "place_order",
         "track_order",
         "cancel_order",
@@ -162,6 +165,16 @@ def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
         profile = client.get(
             "/api/profile", headers={"Authorization": f"Bearer {token}"}
         )
+        updated_profile = client.patch(
+            "/api/profile",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "address": "2 Test Road",
+                "diet": "veg",
+                "allergens": [],
+                "default_budget": 700,
+            },
+        )
         login = client.post(
             "/api/auth/login",
             json={
@@ -183,6 +196,11 @@ def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
     assert profile.status_code == 200
     assert profile.json()["diet"] == "jain"
     assert profile.json()["default_budget"] == 650
+    assert updated_profile.status_code == 200
+    assert updated_profile.json()["address"] == "2 Test Road"
+    assert updated_profile.json()["diet"] == "veg"
+    assert updated_profile.json()["allergens"] == []
+    assert updated_profile.json()["default_budget"] == 700
     assert login.status_code == 200
     assert wrong_password.status_code == 401
 
@@ -208,6 +226,7 @@ def test_user_cannot_read_or_change_another_users_cart_or_order(
         assert view_cart(session, user_b.id)["items"][0]["dish_id"] == "D0001"
 
         preview = preview_order(session, user_b.id)
+        confirm_order(session, user_b.id, preview["confirmation_id"])
         order_b = place_order(session, user_b.id, preview["confirmation_id"])
         read_b_order = client.get(
             f"/api/orders/{order_b['id']}", headers=headers_a

@@ -14,6 +14,8 @@ from app.services.commerce import (
     add_to_cart,
     advance_order_status,
     cancel_order,
+    confirm_high_value_order,
+    confirm_order,
     place_order,
     preview_order,
     remove_from_cart,
@@ -110,6 +112,7 @@ def test_preview_and_place_recheck_user_diet_and_confirmation_is_single_use(
         place_order(session, user.id, preview["confirmation_id"])
 
     user.diet = Diet.nonveg
+    confirm_order(session, user.id, preview["confirmation_id"])
     order = place_order(session, user.id, preview["confirmation_id"])
     assert order["status"] == "PLACED"
     with pytest.raises(ConflictError, match="invalid for this user or cart"):
@@ -129,6 +132,7 @@ def test_place_rechecks_restaurant_open_status(session: Session) -> None:
     user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, user.id, "D0001")
     preview = preview_order(session, user.id)
+    confirm_order(session, user.id, preview["confirmation_id"])
     restaurant = session.get(Restaurant, "R001")
     assert restaurant is not None
     restaurant.is_open = False
@@ -156,6 +160,7 @@ def test_order_operations_are_scoped_to_the_owner(session: Session) -> None:
     other_user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, owner.id, "D0001")
     preview = preview_order(session, owner.id)
+    confirm_order(session, owner.id, preview["confirmation_id"])
     order = place_order(session, owner.id, preview["confirmation_id"])
 
     with pytest.raises(NotFoundError):
@@ -211,6 +216,12 @@ def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> N
         preview_response = client.post("/api/cart/preview", headers=headers)
         assert preview_response.status_code == 200
         confirmation_id = preview_response.json()["confirmation_id"]
+        confirm_response = client.post(
+            "/api/orders/confirm",
+            headers=headers,
+            json={"confirmation_id": confirmation_id},
+        )
+        assert confirm_response.status_code == 200
 
         order_response = client.post(
             "/api/orders",
@@ -233,3 +244,44 @@ def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> N
         assert missing_user.status_code == 401
         assert missing_user.json() == {"detail": "Invalid or expired bearer token"}
     app.dependency_overrides.clear()
+
+
+def test_order_requires_preview_confirmation_and_second_high_value_confirmation(
+    session: Session,
+) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001", quantity=6)
+    preview = preview_order(session, user.id)
+    confirmation_id = preview["confirmation_id"]
+
+    with pytest.raises(ConflictError, match="Explicit user confirmation"):
+        place_order(session, user.id, confirmation_id)
+
+    first_confirmation = confirm_order(session, user.id, confirmation_id)
+    assert first_confirmation["subtotal"] == 2058
+    assert first_confirmation["requires_high_value_confirmation"] is True
+
+    with pytest.raises(ConflictError, match="second confirmation"):
+        place_order(session, user.id, confirmation_id)
+
+    high_value_confirmation = confirm_high_value_order(
+        session, user.id, confirmation_id
+    )
+    assert high_value_confirmation["high_value_confirmed"] is True
+    assert place_order(session, user.id, confirmation_id)["status"] == "PLACED"
+
+
+def test_orders_at_or_below_2000_need_only_one_confirmation(
+    session: Session,
+) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id)
+    confirm_order(session, user.id, preview["confirmation_id"])
+
+    with pytest.raises(ConflictError, match="only required for orders over"):
+        confirm_high_value_order(session, user.id, preview["confirmation_id"])
+    assert (
+        place_order(session, user.id, preview["confirmation_id"])["status"]
+        == "PLACED"
+    )
