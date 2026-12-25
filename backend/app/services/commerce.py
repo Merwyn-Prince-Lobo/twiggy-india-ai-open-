@@ -262,10 +262,17 @@ def get_menu(
 
 
 def add_to_cart(
-    session: Session, user_id: str, dish_id: str, quantity: int = 1
+    session: Session,
+    user_id: str,
+    dish_id: str,
+    quantity: int = 1,
+    *,
+    max_total: int | None = None,
 ) -> dict[str, Any]:
     if quantity < 1:
         raise ServiceError("Quantity must be at least one")
+    if max_total is not None and max_total < 0:
+        raise ServiceError("Maximum total cannot be negative")
     user = _get_user(session, user_id)
     dish = session.get(Dish, dish_id)
     if dish is None:
@@ -278,6 +285,9 @@ def add_to_cart(
     cart = _get_active_cart(session, user_id)
     if cart.items and _cart_restaurant_id(cart) != restaurant.id:
         raise ConflictError("Remove the current restaurant's items before switching")
+    projected_subtotal = _cart_subtotal(cart) + dish.price * quantity
+    if max_total is not None and projected_subtotal > max_total:
+        raise ConflictError("Cart would exceed the requested maximum total")
 
     existing_item = next((item for item in cart.items if item.dish_id == dish_id), None)
     if existing_item is None:
@@ -321,11 +331,17 @@ def view_cart(session: Session, user_id: str) -> dict[str, Any]:
 
 
 def preview_order(
-    session: Session, user_id: str, *, confirmation_ttl_seconds: int = 300
+    session: Session,
+    user_id: str,
+    *,
+    confirmation_ttl_seconds: int = 300,
+    max_total: int | None = None,
 ) -> dict[str, Any]:
     user = _get_user(session, user_id)
     cart = _get_active_cart(session, user_id)
     restaurant = _validate_cart(session, user, cart)
+    if max_total is not None and _cart_subtotal(cart) > max_total:
+        raise ConflictError("Cart exceeds the requested maximum total")
     now = datetime.now(timezone.utc)
     _void_confirmations(session, cart.id)
     confirmation = OrderConfirmation(
@@ -375,70 +391,65 @@ def _validated_order_confirmation(
     return user, cart, confirmation, restaurant, _cart_subtotal(cart)
 
 
-def _approval_response(
-    confirmation_id: str, subtotal: int, approval: OrderApproval
-) -> dict[str, Any]:
-    return {
-        "confirmation_id": confirmation_id,
-        "subtotal": subtotal,
-        "requires_high_value_confirmation": subtotal > HIGH_VALUE_ORDER_THRESHOLD,
-        "user_confirmed": approval.user_confirmed_at is not None,
-        "high_value_confirmed": approval.high_value_confirmed_at is not None,
-    }
-
-
-def confirm_order(
-    session: Session, user_id: str, confirmation_id: str
-) -> dict[str, Any]:
-    _, _, confirmation, _, subtotal = _validated_order_confirmation(
-        session, user_id, confirmation_id
-    )
-    approval = session.get(OrderApproval, confirmation.id)
-    if approval is None:
-        approval = OrderApproval(confirmation_id=confirmation.id)
-        session.add(approval)
-    if approval.user_confirmed_at is None:
-        approval.user_confirmed_at = datetime.now(timezone.utc)
-    session.flush()
-    return _approval_response(confirmation.id, subtotal, approval)
-
-
-def confirm_high_value_order(
-    session: Session, user_id: str, confirmation_id: str
-) -> dict[str, Any]:
-    _, _, confirmation, _, subtotal = _validated_order_confirmation(
-        session, user_id, confirmation_id
-    )
-    if subtotal <= HIGH_VALUE_ORDER_THRESHOLD:
-        raise ConflictError(
-            "A second confirmation is only required for orders over ₹2,000"
-        )
-    approval = session.get(OrderApproval, confirmation.id)
-    if approval is None or approval.user_confirmed_at is None:
-        raise ConflictError("Confirm the order preview before the second confirmation")
-    if approval.high_value_confirmed_at is None:
-        approval.high_value_confirmed_at = datetime.now(timezone.utc)
-    session.flush()
-    return _approval_response(confirmation.id, subtotal, approval)
-
-
 def place_order(
-    session: Session, user_id: str, confirmation_id: str
+    session: Session,
+    user_id: str,
+    confirmation_id: str,
+    *,
+    user_confirmed: bool,
+    high_value_confirmed: bool = False,
 ) -> dict[str, Any]:
-    user, cart, confirmation, restaurant, subtotal = _validated_order_confirmation(
+    if not user_confirmed:
+        raise ConflictError("Explicit user confirmation is required")
+    _, cart, confirmation, restaurant, subtotal = _validated_order_confirmation(
         session, user_id, confirmation_id
     )
+    now = datetime.now(timezone.utc)
     approval = session.get(OrderApproval, confirmation.id)
-    if approval is None or approval.user_confirmed_at is None:
-        raise ConflictError("Explicit user confirmation is required")
-    if (
-        subtotal > HIGH_VALUE_ORDER_THRESHOLD
-        and approval.high_value_confirmed_at is None
-    ):
-        raise ConflictError("A second confirmation is required for orders over ₹2,000")
+    if subtotal > HIGH_VALUE_ORDER_THRESHOLD:
+        if approval is None:
+            if high_value_confirmed:
+                raise ConflictError(
+                    "A second confirmation cannot be supplied before the first"
+                )
+            approval = OrderApproval(
+                confirmation_id=confirmation.id,
+                user_confirmed_at=now,
+            )
+            session.add(approval)
+            session.flush()
+            return {
+                "status": "AWAITING_HIGH_VALUE_CONFIRMATION",
+                "confirmation_id": confirmation.id,
+                "subtotal": subtotal,
+                "total": subtotal,
+                "requires_high_value_confirmation": True,
+            }
+        if approval.user_confirmed_at is None:
+            raise ConflictError("Explicit user confirmation is required")
+        if not high_value_confirmed:
+            return {
+                "status": "AWAITING_HIGH_VALUE_CONFIRMATION",
+                "confirmation_id": confirmation.id,
+                "subtotal": subtotal,
+                "total": subtotal,
+                "requires_high_value_confirmation": True,
+            }
+        approval.high_value_confirmed_at = now
+    else:
+        if high_value_confirmed:
+            raise ConflictError(
+                "A second confirmation is only required for orders over ₹2,000"
+            )
+        if approval is None:
+            session.add(
+                OrderApproval(
+                    confirmation_id=confirmation.id,
+                    user_confirmed_at=now,
+                )
+            )
 
     cart_hash = _cart_hash(cart)
-    now = datetime.now(timezone.utc)
     consumed = session.execute(
         update(OrderConfirmation)
         .where(

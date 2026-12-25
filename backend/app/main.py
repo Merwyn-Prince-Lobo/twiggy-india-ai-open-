@@ -36,8 +36,9 @@ def create_app() -> FastAPI:
 
     web_origins = [
         origin.strip()
-        for origin in os.getenv(
-            "WEB_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000"
+        for origin in (
+            os.getenv("WEB_ORIGINS")
+            or "http://localhost:3000,http://127.0.0.1:3000"
         ).split(",")
         if origin.strip()
     ]

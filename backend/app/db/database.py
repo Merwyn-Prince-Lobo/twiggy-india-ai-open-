@@ -1,7 +1,7 @@
 import os
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,6 +27,22 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def init_db(target_engine: Engine = engine) -> None:
+    if target_engine.dialect.name == "sqlite":
+        inspector = inspect(target_engine)
+        if inspector.has_table("users"):
+            user_columns = {
+                column["name"] for column in inspector.get_columns("users")
+            }
+            if "default_budget" not in user_columns:
+                with target_engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE users ADD COLUMN "
+                        "default_budget INTEGER NOT NULL DEFAULT 500"
+                    )
+                    if "budget" in user_columns:
+                        connection.exec_driver_sql(
+                            "UPDATE users SET default_budget = budget"
+                        )
     Base.metadata.create_all(bind=target_engine)
 
 

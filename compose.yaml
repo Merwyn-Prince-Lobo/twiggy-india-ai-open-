@@ -1,0 +1,28 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - backend/.env
+    environment:
+      DATABASE_URL: sqlite:////var/lib/twiggy_genie.db
+      WEB_ORIGINS: http://localhost:3000
+    ports:
+      - "8000:8000"
+    volumes:
+      - twiggy-db:/var/lib
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      - api
+    ports:
+      - "3000:3000"
+
+volumes:
+  twiggy-db:

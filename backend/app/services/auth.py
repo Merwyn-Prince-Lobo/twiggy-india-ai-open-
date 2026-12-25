@@ -11,8 +11,10 @@ from sqlalchemy.orm import Session
 from app.db.models import Diet, User
 from app.services.errors import ConflictError, UnauthorizedError
 
-JWT_ISSUER = os.getenv("JWT_ISSUER", "http://127.0.0.1:8000")
-MCP_RESOURCE_URL = os.getenv("MCP_RESOURCE_URL", "http://127.0.0.1:8000/mcp")
+JWT_ISSUER = os.getenv("JWT_ISSUER") or "http://127.0.0.1:8000"
+MCP_RESOURCE_URL = (
+    os.getenv("MCP_RESOURCE_URL") or "http://127.0.0.1:8000/mcp"
+)
 ACCESS_TOKEN_TTL = timedelta(hours=1)
 PASSWORD_HASHER = PasswordHash.recommended()
 _DEVELOPMENT_SECRET = secrets.token_urlsafe(48)

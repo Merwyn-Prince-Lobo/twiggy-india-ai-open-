@@ -18,10 +18,12 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Mapped, Mapper, mapped_column, relationship, synonym
 
 from app.db.base import Base
 
@@ -90,6 +92,9 @@ class User(Base):
     default_budget: Mapped[int] = mapped_column(
         "default_budget", Integer, default=500, nullable=False
     )
+    legacy_budget: Mapped[int] = mapped_column(
+        "budget", Integer, default=500, nullable=False
+    )
     budget = synonym("default_budget")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
@@ -101,6 +106,16 @@ class User(Base):
     orders: Mapped[list[Order]] = relationship(back_populates="user")
     confirmations: Mapped[list[OrderConfirmation]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
+    )
+
+
+@event.listens_for(User, "before_insert")
+@event.listens_for(User, "before_update")
+def _sync_legacy_budget(
+    _: Mapper[User], __: Connection, user: User
+) -> None:
+    user.legacy_budget = (
+        user.default_budget if user.default_budget is not None else 500
     )
 
 

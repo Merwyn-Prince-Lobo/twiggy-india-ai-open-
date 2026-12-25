@@ -1,6 +1,6 @@
 import json
 import os
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any, Protocol
 
@@ -11,6 +11,12 @@ from mcp.client.streamable_http import streamable_http_client
 from app.agent.llm import ToolDefinition
 
 DEFAULT_MCP_URL = "http://127.0.0.1:8000/mcp"
+
+
+def _unwrap_tool_result(value: Any) -> Any:
+    if isinstance(value, dict) and set(value) == {"result"}:
+        return value["result"]
+    return value
 
 
 class ToolSession(Protocol):
@@ -48,7 +54,7 @@ class McpToolSession:
             )
             return {"error": text or f"MCP tool {name} failed"}
         if result.structured_content is not None:
-            return result.structured_content
+            return _unwrap_tool_result(result.structured_content)
 
         text_parts = [
             item.text for item in result.content if hasattr(item, "text")
@@ -57,7 +63,7 @@ class McpToolSession:
             return {}
         text = "\n".join(text_parts)
         try:
-            return json.loads(text)
+            return _unwrap_tool_result(json.loads(text))
         except json.JSONDecodeError:
             return {"text": text}
 
@@ -76,9 +82,24 @@ class McpToolSessionFactory:
             headers={"Authorization": f"Bearer {access_token}"},
             timeout=30.0,
         ) as http_client:
-            async with streamable_http_client(
-                url, http_client=http_client
-            ) as (read_stream, write_stream, _):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    yield McpToolSession(session)
+            try:
+                async with streamable_http_client(
+                    url, http_client=http_client
+                ) as (read_stream, write_stream):
+                    async with ClientSession(read_stream, write_stream) as session:
+                        await session.initialize()
+                        yield McpToolSession(session)
+            except ExceptionGroup as error_group:
+                error: BaseException = error_group
+                while (
+                    isinstance(error, ExceptionGroup)
+                    and len(error.exceptions) == 1
+                ):
+                    error = error.exceptions[0]
+                if (
+                    error is not error_group
+                    and isinstance(error, Exception)
+                    and not isinstance(error, ExceptionGroup)
+                ):
+                    raise error from None
+                raise

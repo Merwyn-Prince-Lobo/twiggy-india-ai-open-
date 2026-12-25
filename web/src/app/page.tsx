@@ -1,8 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { FormEvent, useEffect, useRef, useState } from "react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000";
+const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
 
@@ -358,10 +359,10 @@ export default function Home() {
     return (
       <main className="auth-page">
         <div className="auth-card">
-          <a className="brand" href="/">
+          <Link className="brand" href="/">
             <span className="brand-mark">t.</span>
             <span>twiggy genie</span>
-          </a>
+          </Link>
           <p className="eyebrow">YOUR FOOD, YOUR WAY</p>
           <h1>{authMode === "signup" ? "A better kind of craving." : "Welcome back."}</h1>
           <p className="auth-copy">
@@ -477,10 +478,10 @@ export default function Home() {
   return (
     <main className="workspace">
       <header className="topbar">
-        <a className="brand" href="/">
+        <Link className="brand" href="/">
           <span className="brand-mark">t.</span>
           <span>twiggy genie</span>
-        </a>
+        </Link>
         <div className="topbar-right">
           <span className="online-dot" />
           <span className="online-label">Genie is ready</span>

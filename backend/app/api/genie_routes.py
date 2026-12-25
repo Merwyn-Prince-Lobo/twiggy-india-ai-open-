@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
@@ -9,10 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 
-from app.agent.gemini import GeminiModel
 from app.agent.genie import GenieAgent, GenieAgentError
 from app.agent.llm import LlmConfigurationError, LlmProviderError
-from app.agent.mcp_client import McpToolSessionFactory
 from app.api.dependencies import CurrentUser, DbSession, bearer_scheme
 from app.api.schemas import GenieChatRequest
 from app.services.errors import ServiceError
@@ -70,8 +67,22 @@ def genie_chat_endpoint(
             ServiceError,
             httpx2.HTTPError,
         ) as error:
-            logger.exception("Genie chat turn failed")
-            yield _sse({"type": "error", "detail": str(error)})
+            logger.error("Genie chat turn failed (%s)", type(error).__name__)
+            yield _sse(
+                {
+                    "type": "error",
+                    "detail": str(error),
+                    "provider_status_code": (
+                        error.status_code
+                        if isinstance(error, LlmProviderError)
+                        else None
+                    ),
+                    "retryable": (
+                        isinstance(error, LlmProviderError)
+                        and error.status_code == 429
+                    ),
+                }
+            )
 
     return StreamingResponse(
         events(),

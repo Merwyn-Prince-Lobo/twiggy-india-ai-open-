@@ -7,15 +7,21 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import get_session, init_db
-from app.db.models import Diet, Dish, OrderConfirmation, Restaurant, User, VegType
+from app.db.models import (
+    CartItem,
+    Diet,
+    Dish,
+    OrderConfirmation,
+    Restaurant,
+    User,
+    VegType,
+)
 from app.main import create_app
 from app.db.seed import seed_database
 from app.services.commerce import (
     add_to_cart,
     advance_order_status,
     cancel_order,
-    confirm_high_value_order,
-    confirm_order,
     place_order,
     preview_order,
     remove_from_cart,
@@ -70,6 +76,61 @@ def test_add_cart_checks_allergens_and_diet(session: Session) -> None:
         add_to_cart(session, nonveg_user.id, "D0002")
 
 
+def test_jain_and_eggetarian_diet_constraints(session: Session) -> None:
+    jain_user = _new_user(session, diet=Diet.jain)
+    non_jain_dish = session.scalar(
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Dish.veg_type == VegType.veg,
+            Dish.jain_friendly.is_(False),
+        )
+    )
+    jain_dish = session.scalar(
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Dish.veg_type == VegType.veg,
+            Dish.jain_friendly.is_(True),
+        )
+    )
+    assert non_jain_dish is not None
+    assert jain_dish is not None
+    with pytest.raises(ServiceError, match="Jain-friendly"):
+        add_to_cart(session, jain_user.id, non_jain_dish.id)
+    add_to_cart(session, jain_user.id, jain_dish.id)
+
+    egg_user = _new_user(session, diet=Diet.eggetarian)
+    egg_dish = session.scalar(
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Dish.veg_type == VegType.egg,
+        )
+    )
+    assert egg_dish is not None
+    add_to_cart(session, egg_user.id, egg_dish.id)
+    with pytest.raises(ServiceError, match="eggetarian diet"):
+        add_to_cart(session, egg_user.id, "D0002")
+
+
+def test_requested_budget_is_enforced_by_cart_and_preview_services(
+    session: Session,
+) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    with pytest.raises(ConflictError, match="maximum total"):
+        add_to_cart(session, user.id, "D0001", max_total=300)
+    assert session.scalar(select(CartItem)) is None
+
+    add_to_cart(session, user.id, "D0001")
+    with pytest.raises(ConflictError, match="maximum total"):
+        preview_order(session, user.id, max_total=300)
+    assert session.scalar(select(OrderConfirmation)) is None
+
+
 def test_confirmation_is_voided_after_cart_changes(session: Session) -> None:
     user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, user.id, "D0001")
@@ -80,7 +141,12 @@ def test_confirmation_is_voided_after_cart_changes(session: Session) -> None:
     assert confirmation is not None
     assert confirmation.used_at is not None
     with pytest.raises(ConflictError, match="already been used"):
-        place_order(session, user.id, preview["confirmation_id"])
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
 
 
 def test_removing_cart_item_voids_preview(session: Session) -> None:
@@ -109,14 +175,25 @@ def test_preview_and_place_recheck_user_diet_and_confirmation_is_single_use(
     preview = preview_order(session, user.id)
     user.diet = Diet.veg
     with pytest.raises(ServiceError, match="vegetarian diet"):
-        place_order(session, user.id, preview["confirmation_id"])
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
 
     user.diet = Diet.nonveg
-    confirm_order(session, user.id, preview["confirmation_id"])
-    order = place_order(session, user.id, preview["confirmation_id"])
+    order = place_order(
+        session, user.id, preview["confirmation_id"], user_confirmed=True
+    )
     assert order["status"] == "PLACED"
     with pytest.raises(ConflictError, match="invalid for this user or cart"):
-        place_order(session, user.id, preview["confirmation_id"])
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
 
 
 def test_expired_confirmation_cannot_place_order(session: Session) -> None:
@@ -125,20 +202,29 @@ def test_expired_confirmation_cannot_place_order(session: Session) -> None:
     preview = preview_order(session, user.id, confirmation_ttl_seconds=-1)
 
     with pytest.raises(ConflictError, match="expired"):
-        place_order(session, user.id, preview["confirmation_id"])
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
 
 
 def test_place_rechecks_restaurant_open_status(session: Session) -> None:
     user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, user.id, "D0001")
     preview = preview_order(session, user.id)
-    confirm_order(session, user.id, preview["confirmation_id"])
     restaurant = session.get(Restaurant, "R001")
     assert restaurant is not None
     restaurant.is_open = False
 
     with pytest.raises(ConflictError, match="closed"):
-        place_order(session, user.id, preview["confirmation_id"])
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
 
 
 def test_closed_restaurants_cannot_add_to_cart(session: Session) -> None:
@@ -160,8 +246,9 @@ def test_order_operations_are_scoped_to_the_owner(session: Session) -> None:
     other_user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, owner.id, "D0001")
     preview = preview_order(session, owner.id)
-    confirm_order(session, owner.id, preview["confirmation_id"])
-    order = place_order(session, owner.id, preview["confirmation_id"])
+    order = place_order(
+        session, owner.id, preview["confirmation_id"], user_confirmed=True
+    )
 
     with pytest.raises(NotFoundError):
         track_order(session, other_user.id, order["id"])
@@ -216,17 +303,14 @@ def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> N
         preview_response = client.post("/api/cart/preview", headers=headers)
         assert preview_response.status_code == 200
         confirmation_id = preview_response.json()["confirmation_id"]
-        confirm_response = client.post(
-            "/api/orders/confirm",
-            headers=headers,
-            json={"confirmation_id": confirmation_id},
-        )
-        assert confirm_response.status_code == 200
 
         order_response = client.post(
             "/api/orders",
             headers=headers,
-            json={"confirmation_id": confirmation_id},
+            json={
+                "confirmation_id": confirmation_id,
+                "user_confirmed": True,
+            },
         )
         assert order_response.status_code == 200
         order_id = order_response.json()["id"]
@@ -255,20 +339,35 @@ def test_order_requires_preview_confirmation_and_second_high_value_confirmation(
     confirmation_id = preview["confirmation_id"]
 
     with pytest.raises(ConflictError, match="Explicit user confirmation"):
-        place_order(session, user.id, confirmation_id)
-
-    first_confirmation = confirm_order(session, user.id, confirmation_id)
-    assert first_confirmation["subtotal"] == 2058
-    assert first_confirmation["requires_high_value_confirmation"] is True
-
+        place_order(session, user.id, confirmation_id, user_confirmed=False)
     with pytest.raises(ConflictError, match="second confirmation"):
-        place_order(session, user.id, confirmation_id)
+        place_order(
+            session,
+            user.id,
+            confirmation_id,
+            user_confirmed=True,
+            high_value_confirmed=True,
+        )
 
-    high_value_confirmation = confirm_high_value_order(
-        session, user.id, confirmation_id
+    first_confirmation = place_order(
+        session, user.id, confirmation_id, user_confirmed=True
     )
-    assert high_value_confirmation["high_value_confirmed"] is True
-    assert place_order(session, user.id, confirmation_id)["status"] == "PLACED"
+    assert first_confirmation["status"] == "AWAITING_HIGH_VALUE_CONFIRMATION"
+    assert first_confirmation["subtotal"] == 2058
+
+    assert (
+        place_order(session, user.id, confirmation_id, user_confirmed=True)["status"]
+        == "AWAITING_HIGH_VALUE_CONFIRMATION"
+    )
+
+    order = place_order(
+        session,
+        user.id,
+        confirmation_id,
+        user_confirmed=True,
+        high_value_confirmed=True,
+    )
+    assert order["status"] == "PLACED"
 
 
 def test_orders_at_or_below_2000_need_only_one_confirmation(
@@ -277,11 +376,12 @@ def test_orders_at_or_below_2000_need_only_one_confirmation(
     user = _new_user(session, diet=Diet.veg)
     add_to_cart(session, user.id, "D0001")
     preview = preview_order(session, user.id)
-    confirm_order(session, user.id, preview["confirmation_id"])
-
-    with pytest.raises(ConflictError, match="only required for orders over"):
-        confirm_high_value_order(session, user.id, preview["confirmation_id"])
     assert (
-        place_order(session, user.id, preview["confirmation_id"])["status"]
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )["status"]
         == "PLACED"
     )

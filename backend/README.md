@@ -1,41 +1,48 @@
-# Twiggy Genie backend
+# Backend
 
-## Database schema and dataset
+## Configuration
 
-The backend uses `DATABASE_URL` when set. Without it, SQLAlchemy creates a local
-SQLite database at `./twiggy_genie.db` (relative to the backend working
-directory). For PostgreSQL, use a `postgresql://` or `postgres://` URL; the
-backend connects through psycopg 3.
+The backend loads `backend/.env` before importing application settings. Copy the
+empty root `.env.example` to `backend/.env` and set local values there. Empty
+`DATABASE_URL` uses SQLite at `backend/twiggy_genie.db`; an unset or empty
+`LLM_MODEL` uses the application default. The Gemini key is only read by the
+backend and must not be copied into `web/`.
 
-From the repository root, initialize the schema and seed the bundled dataset:
+`JWT_SECRET` should be a high-entropy value for a persistent deployment. When
+unset, the backend generates an ephemeral key, so existing tokens become
+invalid after restart. `MCP_RESOURCE_URL`, `JWT_ISSUER`, and `WEB_ORIGINS` can
+be configured for non-local environments; empty values use local defaults.
+
+## Database
+
+From this directory:
 
 ```powershell
-Set-Location .\backend
+uv sync
 uv run python -m app.db.seed
 ```
 
-The seed command loads `data\twiggy_genie_v1\restaurants.json` and
-`data\twiggy_genie_v1\dishes.json`. Existing IDs are left unchanged, so reruns
-do not duplicate records. Tests can be run with:
+The idempotent seed loads `data\twiggy_genie_v1\restaurants.json` and
+`data\twiggy_genie_v1\dishes.json`. The local SQLite startup migration
+preserves an existing legacy `budget` column's values while adding
+`default_budget`.
+
+## API and Genie
+
+Run the API from this directory:
 
 ```powershell
-uv run python -m pytest
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-## Commerce REST API
+The web UI runs separately from `web/` with `npm ci` and `npm run dev`. Its
+`NEXT_PUBLIC_API_URL` is public configuration, not a place for credentials.
+The Genie chat endpoint streams SSE events at `POST /api/genie/chat`; every
+catalogue/cart/order operation goes through authenticated MCP calls to `/mcp`
+with the logged-in user's bearer token.
 
-Run the local API from `backend/` with `uv run backend`. It listens on
-`http://127.0.0.1:8000`. The catalog endpoints are `GET /api/restaurants` and
-`GET /api/restaurants/{restaurant_id}/menu`. Cart and order endpoints are
-`GET /api/cart`, `POST /api/cart/items`, `DELETE /api/cart/items/{dish_id}`,
-`POST /api/cart/preview`, `POST /api/orders`, `GET /api/orders/{order_id}`,
-`POST /api/orders/{order_id}/cancel`, and
-`POST /api/orders/{order_id}/simulate-next`.
-
-All private REST endpoints require `Authorization: Bearer <token>`. Sign up at
-`POST /api/auth/signup` and log in at `POST /api/auth/login`; both return a
-`token`. The test-token endpoint accepts exactly this profile shape and creates
-a fresh user:
+Sign up or log in through `/api/auth/signup` and `/api/auth/login`. For a fresh
+test token, `POST /api/eval/token` accepts:
 
 ```json
 {
@@ -46,12 +53,36 @@ a fresh user:
 }
 ```
 
-Send it to `POST /api/eval/token`; the response is `{"token":"..."}`. Use that
-token as the bearer token for REST and the MCP endpoint at `/mcp`. The MCP
-server exposes `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`,
-`preview_order`, `place_order`, `track_order`, and `cancel_order`.
+It returns `{"token":"..."}`. MCP clients pass that token as a Bearer token.
+The server exposes exactly these tools: `search_restaurants`, `get_menu`,
+`add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and
+`cancel_order`.
 
-Configure `JWT_SECRET` to a high-entropy value for a persistent deployment.
-When unset, the process uses an ephemeral random key, so tokens stop working
-after a restart. The order simulator advances an owned order by one lifecycle
-state per call to `simulate-next`.
+`preview_order` creates a one-use, expiring confirmation ID bound to the user
+and cart contents. `place_order` requires an explicit user confirmation; a
+subtotal above ₹2,000 requires another separate confirmation call. These
+checks are in the commerce service, not only in the model prompt. Genie also
+passes an explicit per-request spending limit into `add_to_cart` and
+`preview_order`, where the services reject an over-limit cart.
+
+## Evals
+
+With the API running, use another terminal from this directory:
+
+```powershell
+uv run python ..\evals\run_eval.py --limit 25
+```
+
+The script makes real API/MCP calls, saves each case to
+`evals/results.jsonl`, and resumes incomplete cases on rerun. It honors a
+minimum request interval, retries 429 responses with bounded exponential
+backoff only when the turn made no mutating tool calls, and reports task
+success, constraint violations, average tool calls, latency, and a free-tier
+cost estimate. The cost is not account billing data; see the root README for
+the recorded run results.
+
+## Verification
+
+```powershell
+uv run python -m pytest
+```

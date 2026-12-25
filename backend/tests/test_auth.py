@@ -20,7 +20,6 @@ from app.services.auth import (
 )
 from app.services.commerce import (
     add_to_cart,
-    confirm_order,
     place_order,
     preview_order,
     track_order,
@@ -111,13 +110,26 @@ def test_mcp_verifies_bearer_and_publishes_typed_tools(
         "add_to_cart",
         "view_cart",
         "preview_order",
-        "confirm_order",
-        "confirm_high_value_order",
         "place_order",
         "track_order",
         "cancel_order",
     }
-    assert "confirmation_id" in tools_by_name["place_order"].input_schema["required"]
+    assert {
+        "confirmation_id",
+        "user_confirmed",
+    } <= set(tools_by_name["place_order"].input_schema["required"])
+    assert "max_total" in tools_by_name["add_to_cart"].input_schema["properties"]
+    assert "max_total" in tools_by_name["preview_order"].input_schema["properties"]
+    assert (
+        "description"
+        not in tools_by_name["search_restaurants"]
+        .output_schema["$defs"]["McpRestaurantResponse"]["properties"]
+    )
+    assert (
+        "description"
+        not in tools_by_name["get_menu"]
+        .output_schema["$defs"]["McpMenuRestaurantResponse"]["properties"]
+    )
     assert "items" in tools_by_name["view_cart"].output_schema["properties"]
 
 
@@ -226,8 +238,12 @@ def test_user_cannot_read_or_change_another_users_cart_or_order(
         assert view_cart(session, user_b.id)["items"][0]["dish_id"] == "D0001"
 
         preview = preview_order(session, user_b.id)
-        confirm_order(session, user_b.id, preview["confirmation_id"])
-        order_b = place_order(session, user_b.id, preview["confirmation_id"])
+        order_b = place_order(
+            session,
+            user_b.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
         read_b_order = client.get(
             f"/api/orders/{order_b['id']}", headers=headers_a
         )

@@ -1,0 +1,13 @@
+.git
+.venv
+**/.venv
+**/node_modules
+**/.next
+**/__pycache__
+**/*.pyc
+**/*.db
+.env
+.env.*
+backend/.env
+web/.env*
+evals/results.jsonl

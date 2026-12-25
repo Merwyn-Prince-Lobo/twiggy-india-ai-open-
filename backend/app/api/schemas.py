@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -11,6 +12,20 @@ class RestaurantResponse(BaseModel):
     city: str
     cuisine: str
     description: str
+    latitude: float
+    longitude: float
+    rating: float
+    open_hours: str
+    is_open: bool
+    price_band: int
+    delivery_eta_minutes: int | None
+
+
+class McpRestaurantResponse(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
     latitude: float
     longitude: float
     rating: float
@@ -47,6 +62,19 @@ class RestaurantMenuResponse(BaseModel):
     dishes: list[DishResponse]
 
 
+class McpMenuRestaurantResponse(BaseModel):
+    id: str
+    name: str
+    city: str
+    cuisine: str
+    is_open: bool
+
+
+class McpRestaurantMenuResponse(BaseModel):
+    restaurant: McpMenuRestaurantResponse
+    dishes: list[DishResponse]
+
+
 class CartItemRequest(BaseModel):
     dish_id: str
     quantity: int = Field(default=1, ge=1, le=99)
@@ -77,18 +105,8 @@ class OrderPreviewResponse(CartResponse):
 
 class PlaceOrderRequest(BaseModel):
     confirmation_id: str
-
-
-class OrderConfirmationRequest(BaseModel):
-    confirmation_id: str = Field(min_length=1)
-
-
-class OrderApprovalResponse(BaseModel):
-    confirmation_id: str
-    subtotal: int
-    requires_high_value_confirmation: bool
     user_confirmed: bool
-    high_value_confirmed: bool
+    high_value_confirmed: bool = False
 
 
 class GenieChatRequest(BaseModel):
@@ -144,6 +162,17 @@ class OrderResponse(BaseModel):
     total: int
     created_at: datetime
     updated_at: datetime
+
+
+class HighValueConfirmationRequiredResponse(BaseModel):
+    status: Literal["AWAITING_HIGH_VALUE_CONFIRMATION"]
+    confirmation_id: str
+    subtotal: int
+    total: int
+    requires_high_value_confirmation: Literal[True]
+
+
+OrderPlacementResponse = OrderResponse | HighValueConfirmationRequiredResponse
 
 
 class UserProfileResponse(BaseModel):

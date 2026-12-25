@@ -1,7 +1,12 @@
 ﻿.env
+backend/.env
+web/.env
+web/.env.*
+!web/.env.example
 .venv/
 __pycache__/
 node_modules/
 .next/
 
 *.db
+evals/results.jsonl

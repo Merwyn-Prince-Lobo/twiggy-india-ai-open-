@@ -74,6 +74,55 @@ def test_postgres_urls_use_psycopg_three() -> None:
     test_engine.dispose()
 
 
+def test_empty_database_url_uses_the_local_sqlite_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "")
+    test_engine = create_database_engine("")
+
+    assert test_engine.url.drivername == "sqlite"
+    assert test_engine.url.database == "./twiggy_genie.db"
+    test_engine.dispose()
+
+
+def test_sqlite_init_migrates_legacy_budget_column() -> None:
+    test_engine = create_engine("sqlite://")
+    with test_engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE users (
+                id VARCHAR(36) PRIMARY KEY,
+                email VARCHAR(320),
+                password_hash VARCHAR(255),
+                city VARCHAR(100),
+                address TEXT,
+                latitude NUMERIC(9, 6),
+                longitude NUMERIC(9, 6),
+                diet VARCHAR(20) NOT NULL,
+                allergens JSON NOT NULL,
+                budget INTEGER NOT NULL DEFAULT 500,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO users (id, diet, allergens, budget, created_at) "
+            "VALUES ('legacy-user', 'veg', '[]', 1250, CURRENT_TIMESTAMP)"
+        )
+
+    init_db(test_engine)
+    with test_engine.begin() as connection:
+        assert connection.exec_driver_sql(
+            "SELECT default_budget FROM users WHERE id = 'legacy-user'"
+        ).scalar_one() == 1250
+    with Session(test_engine) as session:
+        new_user = User(city="Bengaluru", default_budget=750)
+        session.add(new_user)
+        session.flush()
+        assert new_user.legacy_budget == 750
+    test_engine.dispose()
+
+
 def test_schema_includes_commerce_and_confirmation_tables(session: Session) -> None:
     table_names = inspect(session.get_bind()).get_table_names()
     inspector = inspect(session.get_bind())

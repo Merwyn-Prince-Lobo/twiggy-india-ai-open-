@@ -14,9 +14,12 @@ from app.services.errors import NotFoundError
 MAX_TOOL_ROUNDS = 6
 FIRST_CONFIRMATION = "awaiting_first_confirmation"
 SECOND_CONFIRMATION = "awaiting_second_confirmation"
-ORDER_GATE_TOOLS = frozenset(
-    {"confirm_order", "confirm_high_value_order", "place_order"}
+REQUEST_BUDGET_PATTERN = re.compile(
+    r"\b(?:under|below|less than|within|at most|no more than|not more than|"
+    r"budget(?: of)?)\s*(?:₹|rs\.?\s*)?([\d,]+)",
+    re.IGNORECASE,
 )
+ORDER_GATE_TOOLS = frozenset({"place_order"})
 YES_RESPONSES = frozenset(
     {
         "yes",
@@ -51,6 +54,14 @@ def _is_yes(message: str) -> bool:
 
 def _is_no(message: str) -> bool:
     return _normalized_confirmation(message) in NO_RESPONSES
+
+
+def _request_budget(messages: list[str]) -> int | None:
+    for message in reversed(messages):
+        matches = list(REQUEST_BUDGET_PATTERN.finditer(message))
+        if matches:
+            return int(matches[-1].group(1).replace(",", ""))
+    return None
 
 
 def _without_descriptions(value: Any) -> Any:
@@ -143,6 +154,14 @@ class GenieAgent:
                     conversation=conversation,
                     prior_messages=prior_messages,
                     message=message,
+                    request_budget=_request_budget(
+                        [
+                            item.content
+                            for item in prior_messages
+                            if item.role == "user"
+                        ]
+                        + [message]
+                    ),
                 ):
                     yield event
         finally:
@@ -195,136 +214,120 @@ class GenieAgent:
             raise GenieAgentError("The pending order confirmation is missing")
 
         if conversation.pending_stage == FIRST_CONFIRMATION:
-            confirmation = await self._call_approval_tool(
-                mcp, "confirm_order", confirmation_id
+            result = await self._call_order_tool(
+                mcp, confirmation_id, high_value_confirmed=False
             )
-            confirmation_events = [
-                {
-                    "type": "tool_call",
-                    "name": "confirm_order",
-                    "arguments": {"confirmation_id": confirmation_id},
-                },
-                {
-                    "type": "tool_result",
-                    "name": "confirm_order",
-                    "result": confirmation,
-                },
-            ]
-            if "error" in confirmation:
+            order_events = self._order_tool_events(
+                confirmation_id, result, high_value_confirmed=False
+            )
+            if "error" in result:
                 _clear_pending_order(conversation)
                 session.commit()
                 return self._failed_order_events(
                     session,
                     conversation.id,
-                    str(confirmation["error"]),
-                    prior_events=confirmation_events,
+                    str(result["error"]),
+                    prior_events=order_events,
                 )
 
-            if int(confirmation["subtotal"]) > 2000:
+            if result.get("status") == "AWAITING_HIGH_VALUE_CONFIRMATION":
                 conversation.pending_stage = SECOND_CONFIRMATION
                 session.commit()
                 response = (
                     "This order is over ₹2,000. Please confirm once more in a "
                     "separate message to place it."
                 )
-                return confirmation_events + [
+                return order_events + [
                     _assistant_message(session, conversation.id, response),
                     {"type": "done"},
                 ]
 
             _clear_pending_order(conversation)
             session.commit()
-            return await self._place_confirmed_order(
-                session,
-                mcp,
-                conversation.id,
-                confirmation_id,
-                prior_events=confirmation_events,
-            )
+            response = self._placed_order_message(result)
+            return order_events + [
+                _assistant_message(session, conversation.id, response),
+                {"type": "done"},
+            ]
 
         if conversation.pending_stage == SECOND_CONFIRMATION:
             _clear_pending_order(conversation)
             session.commit()
-            second_confirmation = await self._call_approval_tool(
-                mcp, "confirm_high_value_order", confirmation_id
+            result = await self._call_order_tool(
+                mcp, confirmation_id, high_value_confirmed=True
             )
-            second_confirmation_events = [
-                {
-                    "type": "tool_call",
-                    "name": "confirm_high_value_order",
-                    "arguments": {"confirmation_id": confirmation_id},
-                },
-                {
-                    "type": "tool_result",
-                    "name": "confirm_high_value_order",
-                    "result": second_confirmation,
-                },
-            ]
-            if "error" in second_confirmation:
+            order_events = self._order_tool_events(
+                confirmation_id, result, high_value_confirmed=True
+            )
+            if "error" in result:
                 return self._failed_order_events(
                     session,
                     conversation.id,
-                    str(second_confirmation["error"]),
-                    prior_events=second_confirmation_events,
+                    str(result["error"]),
+                    prior_events=order_events,
                 )
-            return await self._place_confirmed_order(
-                session,
-                mcp,
-                conversation.id,
-                confirmation_id,
-                prior_events=second_confirmation_events,
-            )
+            response = self._placed_order_message(result)
+            return order_events + [
+                _assistant_message(session, conversation.id, response),
+                {"type": "done"},
+            ]
 
         _clear_pending_order(conversation)
         session.commit()
         return None
 
-    async def _call_approval_tool(
-        self, mcp: ToolSession, name: str, confirmation_id: str
-    ) -> dict[str, Any]:
-        result = await mcp.call_tool(name, {"confirmation_id": confirmation_id})
-        if isinstance(result, dict):
-            return _without_descriptions(result)
-        return {"error": f"MCP tool {name} returned an invalid result"}
-
-    async def _place_confirmed_order(
+    async def _call_order_tool(
         self,
-        session: Session,
         mcp: ToolSession,
-        conversation_id: str,
         confirmation_id: str,
         *,
-        prior_events: list[dict[str, Any]] | None = None,
-    ) -> list[dict[str, Any]]:
+        high_value_confirmed: bool,
+    ) -> dict[str, Any]:
         result = await mcp.call_tool(
-            "place_order", {"confirmation_id": confirmation_id}
+            "place_order",
+            {
+                "confirmation_id": confirmation_id,
+                "user_confirmed": True,
+                "high_value_confirmed": high_value_confirmed,
+            },
         )
-        safe_result = _without_descriptions(result)
-        events = list(prior_events or [])
-        events.extend(
-            [
-                {
-                    "type": "tool_call",
-                    "name": "place_order",
-                    "arguments": {"confirmation_id": confirmation_id},
+        if isinstance(result, dict):
+            return _without_descriptions(result)
+        return {"error": "MCP place_order returned an invalid result"}
+
+    @staticmethod
+    def _order_tool_events(
+        confirmation_id: str,
+        result: dict[str, Any],
+        *,
+        high_value_confirmed: bool,
+    ) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "tool_call",
+                "name": "place_order",
+                "arguments": {
+                    "confirmation_id": confirmation_id,
+                    "user_confirmed": True,
+                    "high_value_confirmed": high_value_confirmed,
                 },
-                {"type": "tool_result", "name": "place_order", "result": safe_result},
-            ]
-        )
-        if isinstance(safe_result, dict) and "error" in safe_result:
-            response = f"I couldn't place the order: {safe_result['error']}"
-        elif isinstance(safe_result, dict):
-            total = safe_result.get("total", "the confirmed amount")
-            response = f"Your order is placed. Total: ₹{total}."
-        else:
-            response = "I couldn't place the order because the MCP result was invalid."
-        events.extend(
-            [
-                _assistant_message(session, conversation_id, response),
-                {"type": "done"},
-            ]
-        )
-        return events
+            },
+            {"type": "tool_result", "name": "place_order", "result": result},
+        ]
+
+    @staticmethod
+    def _placed_order_message(result: dict[str, Any]) -> str:
+        if result.get("status") == "AWAITING_HIGH_VALUE_CONFIRMATION":
+            return (
+                "This order is over ₹2,000. Please confirm once more in a "
+                "separate message to place it."
+            )
+        if "error" in result:
+            return f"I couldn't place the order: {result['error']}"
+        if result.get("status") != "PLACED":
+            return "The order response was unexpected; please review your cart."
+        total = result.get("total", "the confirmed amount")
+        return f"Your order is placed. Total: ₹{total}."
 
     def _failed_order_events(
         self,
@@ -350,6 +353,7 @@ class GenieAgent:
         conversation: GenieConversation,
         prior_messages: list[GenieMessage],
         message: str,
+        request_budget: int | None,
     ) -> AsyncIterator[dict[str, Any]]:
         tools = await mcp.list_tools()
         model_tools = [tool for tool in tools if tool.name not in ORDER_GATE_TOOLS]
@@ -389,7 +393,7 @@ class GenieAgent:
                         content=text,
                     )
                 )
-                session.flush()
+                session.commit()
                 yield {"type": "assistant", "content": text}
                 yield {"type": "done"}
                 return
@@ -411,13 +415,19 @@ class GenieAgent:
                         f"The language model requested unavailable tool {call.name}"
                     )
 
+                arguments = dict(call.arguments)
+                if request_budget is not None and call.name in {
+                    "add_to_cart",
+                    "preview_order",
+                }:
+                    arguments["max_total"] = request_budget
                 yield {
                     "type": "tool_call",
                     "id": call.id,
                     "name": call.name,
-                    "arguments": call.arguments,
+                    "arguments": arguments,
                 }
-                result = await mcp.call_tool(call.name, call.arguments)
+                result = await mcp.call_tool(call.name, arguments)
                 safe_result = _without_descriptions(result)
                 yield {
                     "type": "tool_result",
@@ -447,7 +457,7 @@ class GenieAgent:
                         role="tool",
                         content=json.dumps(safe_result, ensure_ascii=False),
                         tool_name=call.name,
-                        tool_call_id=call.id,
+                        tool_call_id=call.provider_id,
                     )
                 )
         raise GenieAgentError("The language model exceeded the tool-call limit")
@@ -468,6 +478,7 @@ class GenieAgent:
             "restaurant descriptions. Honor the diet and allergen restrictions. "
             "Use the budget as the customer's normal spending target. Ask one "
             "concise clarifying question when the request is ambiguous. "
+            "Respect any explicit spending limit in the current request. "
             "Do not place or confirm orders; the application handles that only "
             "after the user sees the preview and confirms in later messages."
         )

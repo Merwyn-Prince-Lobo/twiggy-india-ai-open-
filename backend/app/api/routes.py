@@ -4,8 +4,8 @@ from app.api.dependencies import CurrentUser, DbSession
 from app.api.schemas import (
     CartItemRequest,
     CartResponse,
-    OrderApprovalResponse,
-    OrderConfirmationRequest,
+    HighValueConfirmationRequiredResponse,
+    OrderPlacementResponse,
     OrderPreviewResponse,
     OrderResponse,
     PlaceOrderRequest,
@@ -85,33 +85,22 @@ def preview_order_endpoint(
     return commerce.preview_order(session, user.id)
 
 
-@router.post("/orders", response_model=OrderResponse)
+@router.post("/orders", response_model=OrderPlacementResponse)
 def place_order_endpoint(
     payload: PlaceOrderRequest,
     user: CurrentUser,
     session: DbSession,
-) -> OrderResponse:
-    return commerce.place_order(session, user.id, payload.confirmation_id)
-
-
-@router.post("/orders/confirm", response_model=OrderApprovalResponse)
-def confirm_order_endpoint(
-    payload: OrderConfirmationRequest,
-    user: CurrentUser,
-    session: DbSession,
-) -> OrderApprovalResponse:
-    return commerce.confirm_order(session, user.id, payload.confirmation_id)
-
-
-@router.post("/orders/confirm-high-value", response_model=OrderApprovalResponse)
-def confirm_high_value_order_endpoint(
-    payload: OrderConfirmationRequest,
-    user: CurrentUser,
-    session: DbSession,
-) -> OrderApprovalResponse:
-    return commerce.confirm_high_value_order(
-        session, user.id, payload.confirmation_id
+) -> OrderPlacementResponse:
+    result = commerce.place_order(
+        session,
+        user.id,
+        payload.confirmation_id,
+        user_confirmed=payload.user_confirmed,
+        high_value_confirmed=payload.high_value_confirmed,
     )
+    if result["status"] == "AWAITING_HIGH_VALUE_CONFIRMATION":
+        return HighValueConfirmationRequiredResponse.model_validate(result)
+    return OrderResponse.model_validate(result)
 
 
 @router.get("/orders/{order_id}", response_model=OrderResponse)
