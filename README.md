@@ -40,6 +40,8 @@ Requirements: Python 3.14 with `uv`, Node.js with npm, and a Gemini API key.
    `NEXT_PUBLIC_API_URL` may be left blank for the local default
    `http://127.0.0.1:8000`. Open `http://localhost:3000`, sign up, and edit the
    address, city, diet, allergens, and normal spending target in the profile.
+   Signup and profile city selectors are populated from distinct catalogue
+   cities; the catalogue must be seeded first.
    Genie streams chat text and tool activity; the cart panel refreshes after
    tool calls.
 
@@ -77,24 +79,49 @@ Set-Location ..\web
 npm run lint
 npm run build
 Set-Location ..\backend
-uv run python ..\evals\run_eval.py --limit 25
+uv run python ..\evals\run_eval.py --limit 25 --requests-per-minute 10
 ```
 
 Run the API before starting the eval. It sends the first 25 sample intents
-through the real token, chat, and MCP routes, throttles requests, retries 429s
-with bounded exponential backoff only when no mutating tool ran, and saves each
-result to `evals/results.jsonl`. Rerun the command to resume. Each case reports
-success checks, constraint violations, tool calls, latency, and a free-tier
-cost estimate. The cost estimate is not account billing data. The evaluator's
-heuristics and any partial/quota-limited results should be read alongside the
-per-intent checkpoint.
+through the real token, chat, and MCP routes. It throttles chat requests (10 per
+minute by default; configure with `--requests-per-minute`), stops and saves a
+checkpoint on provider limits, and resumes on rerun. Results are kept in a
+model-specific JSONL file; a checkpoint for a different or unrecorded model is
+rejected rather than mixed. Each case reports success checks, constraint
+violations, tool calls, latency, and a configured free-tier cost estimate.
+That estimate is not account billing data. The evaluator uses heuristics, so
+read partial results alongside the per-intent checkpoint.
 
-Latest live attempt: the run selected 25 intents, completed 1 (0/1 task
-successes, 0 constraint-violating intents, 6 average tool calls, 45.73s average
-latency, and a $0.0000 free-tier estimate), then paused after a retryable
-provider limit on intent 2. The remaining 23 intents were not run. This is a
-partial heuristic result, not a full evaluation score; resume after provider
-availability improves.
+| Model | Selected / planned intents | Intents completed | Task success | Constraint-violating intents | Avg. tool calls | Avg. latency | Estimated cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy checkpoint (model not recorded) | 25 | 1 | 0/1 | 0 | 6.00 | 45.73s | $0.0000 |
+| `gemini-3.5-flash-lite` | 25 | 25 | 5/25 | 0 | 0.84 | 11.61s | $0.0000 |
+| `gemini-3.5-flash-lite` (fresh city/filter run) | 25 | 25 | 15/25 | 0 | 3.32 | 23.99s | $0.0000 |
+
+The legacy `evals/results.jsonl` contains one completed intent and one
+retryable failure but no model field; its recorded metrics above are preserved
+as historical data and it is not resumed by the model-aware runner. The
+25-intent `gemini-3.5-flash-lite` run is stored separately in
+`evals/results-gemini-3.5-flash-lite.jsonl`. Its one failed high-value
+confirmation check was intent 5 (`asks_again_above_2000`); there were no
+constraint violations across the run. An earlier live smoke exposed a closed
+database transaction after a tool round. The session dependency was corrected
+and a fake-model regression test added; a post-fix real chat then completed
+with six MCP tool calls and results. No per-intent behavior was special-cased.
+
+The latest 25-intent run after reducing repeated catalogue/cart work is in
+`evals/results-gemini-3.5-flash-lite-city-filter.jsonl`; all 25 completed with
+15 task successes and no constraint-violating intents. Intent 5
+(`order 10 paneer biryanis for the office`) still failed the
+`asks_again_above_2000` task heuristic; this run did not record an order
+placement or a constraint violation for that intent. The MCP/service second
+confirmation gate remains enforced and covered by tests. Search filters,
+database-backed city aliases, reuse of the `add_to_cart` cart snapshot, and a
+tool-free final model round were added without special-casing sample intents.
+Task success rose from 5/25 in the previous run, but average tool calls and
+latency also rose (0.84 to 3.32 calls; 11.61s to 23.99s). The first 25 eval
+intents do not include a Bangalore request, so the alias and tool-limit fix are
+covered by focused tests rather than that live eval.
 
 ## Container configuration
 

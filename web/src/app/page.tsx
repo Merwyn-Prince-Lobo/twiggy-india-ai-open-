@@ -49,6 +49,9 @@ type AgentEvent = {
   arguments?: unknown;
   result?: unknown;
   detail?: string;
+  provider_status_code?: number;
+  rate_limit_period?: "daily" | "per_minute" | "unknown";
+  retryable?: boolean;
 };
 
 async function apiRequest<T>(
@@ -87,6 +90,9 @@ export default function Home() {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [address, setAddress] = useState("");
   const [city, setCity] = useState("");
+  const [cities, setCities] = useState<string[]>([]);
+  const [citiesLoading, setCitiesLoading] = useState(true);
+  const [citiesError, setCitiesError] = useState("");
   const [diet, setDiet] = useState<Diet>("veg");
   const [allergens, setAllergens] = useState("");
   const [budget, setBudget] = useState("500");
@@ -95,9 +101,35 @@ export default function Home() {
   const [draft, setDraft] = useState("");
   const [activities, setActivities] = useState<Activity[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
+  const [cartNotice, setCartNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    void apiRequest<string[]>("/api/cities", null)
+      .then((availableCities) => {
+        if (active) {
+          setCities(availableCities);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setCitiesError(
+            error instanceof Error ? error.message : "Could not load cities",
+          );
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setCitiesLoading(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!token) {
@@ -132,8 +164,9 @@ export default function Home() {
     try {
       const next = await apiRequest<Cart>("/api/cart", currentToken);
       setCart(next);
+      setCartNotice("");
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "Could not load cart");
+      setCartNotice(error instanceof Error ? error.message : "Could not load cart");
     }
   }
 
@@ -176,7 +209,9 @@ export default function Home() {
     return value
       .split(",")
       .map((item) => item.trim())
-      .filter(Boolean);
+      .filter(
+        (item) => item && item !== "-" && item.toLocaleLowerCase() !== "none",
+      );
   }
 
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
@@ -215,7 +250,6 @@ export default function Home() {
     const replyId = `assistant-${Date.now()}`;
     const userId = `user-${Date.now()}`;
     setDraft("");
-    setNotice("");
     setActivities([]);
     setBusy(true);
     setMessages((current) => [
@@ -299,7 +333,6 @@ export default function Home() {
           });
           void loadCart(token);
         } else if (event.type === "error" && event.detail) {
-          setNotice(event.detail);
           setMessages((current) =>
             current.map((item) =>
               item.id === replyId ? { ...item, content: event.detail! } : item,
@@ -332,11 +365,15 @@ export default function Home() {
     } catch (error) {
       const messageText =
         error instanceof Error ? error.message : "The chat request failed";
-      setNotice(messageText);
       setMessages((current) =>
         current.map((item) =>
-          item.id === replyId && !item.content
-            ? { ...item, content: messageText }
+          item.id === replyId
+            ? {
+                ...item,
+                content: item.content
+                  ? `${item.content}\n${messageText}`
+                  : messageText,
+              }
             : item,
         ),
       );
@@ -352,6 +389,7 @@ export default function Home() {
     setMessages([]);
     setActivities([]);
     setCart(null);
+    setCartNotice("");
     setConversationId(null);
   }
 
@@ -411,11 +449,19 @@ export default function Home() {
                 <div className="field-row">
                   <label>
                     City
-                    <input
+                    <select
                       onChange={(event) => setCity(event.target.value)}
-                      placeholder="Bengaluru"
                       value={city}
-                    />
+                    >
+                      <option value="">
+                        {citiesLoading ? "Loading cities…" : "Select a city"}
+                      </option>
+                      {cities.map((availableCity) => (
+                        <option key={availableCity} value={availableCity}>
+                          {availableCity}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                   <label>
                     Diet
@@ -430,6 +476,7 @@ export default function Home() {
                     </select>
                   </label>
                 </div>
+                {citiesError && <p className="notice error">{citiesError}</p>}
                 <label>
                   Delivery address <span className="optional">optional</span>
                   <input
@@ -517,11 +564,19 @@ export default function Home() {
             </label>
             <label>
               City
-              <input
+              <select
                 onChange={(event) => setCity(event.target.value)}
                 value={city}
-              />
+              >
+                <option value="">Select a city</option>
+                {cities.map((availableCity) => (
+                  <option key={availableCity} value={availableCity}>
+                    {availableCity}
+                  </option>
+                ))}
+              </select>
             </label>
+            {citiesError && <p className="notice error">{citiesError}</p>}
             <label>
               Diet
               <select
@@ -711,6 +766,7 @@ export default function Home() {
               </p>
             </>
           )}
+          {cartNotice && <p className="notice error">{cartNotice}</p>}
         </aside>
       </div>
     </main>

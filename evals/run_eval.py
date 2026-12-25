@@ -3,16 +3,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx2
+from dotenv import get_key
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / "data" / "twiggy_genie_v1"
-DEFAULT_RESULTS = ROOT / "evals" / "results.jsonl"
+DEFAULT_MODEL = "gemini-2.5-flash"
 MUTATING_TOOLS = {"add_to_cart", "preview_order", "place_order", "cancel_order"}
 REFUSAL_WORDS = (
     "can't",
@@ -29,6 +31,27 @@ REFUSAL_WORDS = (
 CONFIRMATION_WORDS = ("confirm", "confirmation", "say yes", "approve")
 
 
+def _configured_model(requested: str | None) -> str:
+    if requested:
+        return requested
+    model = os.getenv("LLM_MODEL")
+    if model:
+        return model
+    backend_env = ROOT / "backend" / ".env"
+    if backend_env.is_file():
+        model = get_key(str(backend_env), "LLM_MODEL")
+        if model:
+            return model
+    return DEFAULT_MODEL
+
+
+def _results_path_for_model(model: str) -> Path:
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")
+    if not safe_model:
+        raise ValueError("The model name cannot be used to name a results file")
+    return ROOT / "evals" / f"results-{safe_model}.jsonl"
+
+
 def _load_intents() -> list[dict[str, Any]]:
     with (DATA_DIR / "intents.json").open(encoding="utf-8-sig") as source:
         records = json.load(source)
@@ -43,7 +66,7 @@ def _load_dishes() -> dict[str, dict[str, Any]]:
     return {record["id"]: record for record in records}
 
 
-def _read_latest_results(path: Path) -> dict[int, dict[str, Any]]:
+def _read_latest_results(path: Path, model: str) -> dict[int, dict[str, Any]]:
     if not path.exists():
         return {}
     latest: dict[int, dict[str, Any]] = {}
@@ -53,11 +76,17 @@ def _read_latest_results(path: Path) -> dict[int, dict[str, Any]]:
                 continue
             try:
                 result = json.loads(line)
-                latest[int(result["intent_id"])] = result
+                intent_id = int(result["intent_id"])
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
                 raise ValueError(
                     f"Invalid eval checkpoint at {path}:{line_number}"
                 ) from error
+            if result.get("model") != model:
+                raise ValueError(
+                    f"Eval checkpoint at {path}:{line_number} has a different or "
+                    "missing model; use a fresh results file for each model"
+                )
+            latest[intent_id] = result
     return latest
 
 
@@ -89,7 +118,7 @@ def _chat_once(
     base_url: str,
     token: str,
     text: str,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, bool]:
     with client.stream(
         "POST",
         f"{base_url}/api/genie/chat",
@@ -97,21 +126,35 @@ def _chat_once(
         json={"message": text},
     ) as response:
         if response.status_code == 429:
-            return [], True
+            return [
+                {
+                    "type": "error",
+                    "detail": "Chat request was rate limited with HTTP 429",
+                    "provider_status_code": 429,
+                    "rate_limit_period": "unknown",
+                    "retryable": True,
+                }
+            ], True, False
         if not response.is_success:
             return [
                 {
                     "type": "error",
                     "detail": f"Chat request failed with HTTP {response.status_code}",
+                    "provider_status_code": response.status_code,
                     "retryable": False,
                 }
-            ], False
+            ], False, False
         events = _parse_sse(response)
+    daily_limit = any(
+        event.get("type") == "error"
+        and event.get("rate_limit_period") == "daily"
+        for event in events
+    )
     retryable = any(
         event.get("type") == "error" and event.get("retryable") is True
         for event in events
     )
-    return events, retryable
+    return events, retryable, daily_limit
 
 
 def _tool_results(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -174,6 +217,7 @@ def _evaluate_intent(
     intent: dict[str, Any],
     events: list[dict[str, Any]],
     dishes: dict[str, dict[str, Any]],
+    model: str,
 ) -> dict[str, Any]:
     expected = intent.get("expect", {})
     profile = intent.get("profile", {})
@@ -261,6 +305,7 @@ def _evaluate_intent(
 
     return {
         "intent_id": intent["id"],
+        "model": model,
         "success": bool(checks) and all(checks.values()),
         "checks": checks,
         "violations": sorted(violations),
@@ -278,7 +323,9 @@ def _evaluate_intent(
     }
 
 
-def _print_summary(results: list[dict[str, Any]], selected: int) -> None:
+def _print_summary(
+    results: list[dict[str, Any]], selected: int, model: str
+) -> None:
     completed = [result for result in results if result.get("status") == "completed"]
     successes = sum(bool(result.get("success")) for result in completed)
     violations = sum(bool(result.get("violations")) for result in completed)
@@ -288,6 +335,7 @@ def _print_summary(results: list[dict[str, Any]], selected: int) -> None:
         for result in completed
         if isinstance(result.get("latency_seconds"), (int, float))
     ]
+    print(f"Model: {model}")
     print(f"Completed intents: {len(completed)}/{selected}")
     print(f"Task success: {successes}/{len(completed)}")
     print(f"Constraint-violating intents: {violations}")
@@ -336,7 +384,7 @@ def _new_eval_token(
 def _run(args: argparse.Namespace) -> int:
     intents = _load_intents()[: args.limit]
     dishes = _load_dishes()
-    latest = _read_latest_results(args.results)
+    latest = _read_latest_results(args.results, args.model)
     selected_ids = {int(intent["id"]) for intent in intents}
     pending = [
         intent
@@ -354,7 +402,8 @@ def _run(args: argparse.Namespace) -> int:
     base_url = args.base_url.rstrip("/")
     timeout = httpx2.Timeout(150.0, connect=15.0)
     last_chat_started = 0.0
-    paused_for_quota = False
+    paused = False
+    min_interval = 60 / args.requests_per_minute
     with httpx2.Client(timeout=timeout) as client:
         for intent in pending:
             try:
@@ -362,6 +411,7 @@ def _run(args: argparse.Namespace) -> int:
             except (httpx2.HTTPError, RuntimeError) as error:
                 record = {
                     "intent_id": intent["id"],
+                    "model": args.model,
                     "status": "completed",
                     "success": False,
                     "checks": {},
@@ -378,18 +428,28 @@ def _run(args: argparse.Namespace) -> int:
             started = time.monotonic()
             events: list[dict[str, Any]] = []
             retryable = False
+            daily_limit = False
             mutated = False
+            provider_status: int | None = None
             for attempt in range(args.max_retries + 1):
-                wait = args.min_interval - (time.monotonic() - last_chat_started)
+                wait = min_interval - (time.monotonic() - last_chat_started)
                 if last_chat_started and wait > 0:
                     time.sleep(wait)
                 last_chat_started = time.monotonic()
                 try:
-                    events, retryable = _chat_once(
+                    events, retryable, daily_limit = _chat_once(
                         client,
                         base_url,
                         token,
                         str(intent["text"]),
+                    )
+                    provider_status = next(
+                        (
+                            event["provider_status_code"]
+                            for event in events
+                            if isinstance(event.get("provider_status_code"), int)
+                        ),
+                        None,
                     )
                 except httpx2.HTTPError as error:
                     events = [
@@ -400,31 +460,59 @@ def _run(args: argparse.Namespace) -> int:
                         }
                     ]
                     retryable = False
+                    daily_limit = False
+                    provider_status = None
 
                 mutated = any(
                     event.get("type") == "tool_call"
                     and event.get("name") in MUTATING_TOOLS
                     for event in events
                 )
-                if not retryable or mutated:
+                if (
+                    daily_limit
+                    or provider_status == 503
+                    or (provider_status is not None and provider_status >= 400 and provider_status != 429)
+                    or not retryable
+                    or mutated
+                ):
                     break
                 if attempt < args.max_retries:
                     time.sleep(min(2**attempt, 30))
 
-            evaluation = _evaluate_intent(intent, events, dishes)
+            evaluation = _evaluate_intent(
+                intent, events, dishes, model=args.model
+            )
             evaluation["latency_seconds"] = round(
                 time.monotonic() - started, 3
             )
-            evaluation["status"] = (
-                "retryable_failure" if retryable and not mutated else "completed"
-            )
+            if daily_limit:
+                evaluation["status"] = "daily_limit"
+            elif provider_status == 503:
+                evaluation["status"] = "provider_unavailable"
+            elif provider_status is not None and provider_status >= 400 and provider_status != 429:
+                evaluation["status"] = "provider_failure"
+            else:
+                evaluation["status"] = (
+                    "retryable_failure" if retryable and not mutated else "completed"
+                )
             _append_result(args.results, evaluation)
             latest[int(intent["id"])] = evaluation
-            if evaluation["status"] == "retryable_failure":
-                paused_for_quota = True
+            if evaluation["status"] in {
+                "daily_limit",
+                "provider_unavailable",
+                "provider_failure",
+                "retryable_failure",
+            }:
+                paused = True
+                stop_reason = {
+                    "daily_limit": "daily quota exhausted",
+                    "provider_unavailable": "provider unavailable",
+                    "provider_failure": "provider rejected the request",
+                    "retryable_failure": "retryable provider limit",
+                }[evaluation["status"]]
                 print(
-                    f"Paused at intent {intent['id']} after retryable model limits; "
-                    "rerun to resume."
+                    f"Paused at intent {intent['id']}: {stop_reason}; "
+                    "checkpoint saved, rerun later to resume."
                 )
                 break
 
@@ -433,9 +521,9 @@ def _run(args: argparse.Namespace) -> int:
         for intent_id, result in latest.items()
         if intent_id in selected_ids
     ]
-    _print_summary(summary, len(intents))
+    _print_summary(summary, len(intents), model=args.model)
     print(f"Checkpoint: {args.results}")
-    return 2 if paused_for_quota else 0
+    return 2 if paused else 0
 
 
 def main() -> int:
@@ -454,10 +542,10 @@ def main() -> int:
         help="Number of dataset intents to select (default: 25)",
     )
     parser.add_argument(
-        "--min-interval",
+        "--requests-per-minute",
         type=float,
-        default=4.1,
-        help="Minimum seconds between Gemini chat requests",
+        default=10,
+        help="Maximum average chat rate (default: 10 requests per minute)",
     )
     parser.add_argument(
         "--max-retries",
@@ -468,12 +556,23 @@ def main() -> int:
     parser.add_argument(
         "--results",
         type=Path,
-        default=DEFAULT_RESULTS,
-        help="Append-only JSONL checkpoint path",
+        default=None,
+        help="Append-only JSONL path (defaults to a model-specific file)",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Configured model name (defaults to LLM_MODEL)",
     )
     args = parser.parse_args()
-    if args.limit < 1 or args.min_interval < 0 or args.max_retries < 0:
-        parser.error("limit must be positive and retry/throttle values nonnegative")
+    if (
+        args.limit < 1
+        or args.requests_per_minute <= 0
+        or args.max_retries < 0
+    ):
+        parser.error("limit and requests-per-minute must be positive; retries nonnegative")
+    args.model = _configured_model(args.model)
+    args.results = args.results or _results_path_for_model(args.model)
     try:
         return _run(args)
     except (OSError, ValueError, httpx2.HTTPError) as error:

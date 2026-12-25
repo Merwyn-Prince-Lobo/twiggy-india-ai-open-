@@ -50,7 +50,42 @@ class LlmConfigurationError(Exception):
     pass
 
 
+RateLimitPeriod = Literal["daily", "per_minute", "unknown"]
+
+
 class LlmProviderError(Exception):
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        rate_limit_period: RateLimitPeriod | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.rate_limit_period = rate_limit_period
+
+    @property
+    def user_message(self) -> str:
+        if self.status_code == 429:
+            if self.rate_limit_period == "daily":
+                return (
+                    "Gemini's daily request quota is exhausted. "
+                    "Try again after it resets."
+                )
+            if self.rate_limit_period == "per_minute":
+                return (
+                    "Gemini's per-minute request limit was reached. "
+                    "Wait about a minute before retrying."
+                )
+            return "Gemini's request limit was reached. Please wait before retrying."
+        if self.status_code == 503:
+            return (
+                "Gemini is temporarily unavailable after automatic retries. "
+                "Please try again shortly."
+            )
+        return "Gemini couldn't complete the request. Please try again."
+
+    @property
+    def retryable(self) -> bool:
+        return self.status_code == 429 and self.rate_limit_period != "daily"

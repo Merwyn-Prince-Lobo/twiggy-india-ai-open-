@@ -18,6 +18,10 @@ The Gemini provider and model name are backend configuration. Empty model
 configuration selects the backend default. Tool calling is explicit: the
 provider does not execute functions automatically, and the agent validates
 tool names before forwarding calls to MCP.
+Assistant function-call parts and corresponding function-response parts are
+stored in ordered conversation history. Provider call IDs and thought
+signatures are persisted as JSON metadata and restored into Gemini parts after
+loading a saved conversation.
 
 MCP response schemas omit restaurant descriptions, and Genie also removes any
 description fields recursively before returning results or recording model

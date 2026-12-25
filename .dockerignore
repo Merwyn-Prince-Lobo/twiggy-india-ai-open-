@@ -11,3 +11,4 @@
 backend/.env
 web/.env*
 evals/results.jsonl
+evals/results-*.jsonl

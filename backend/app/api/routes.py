@@ -27,6 +27,7 @@ def search_restaurant_endpoint(
     max_price: int | None = Query(default=None, ge=0),
     min_rating: float | None = Query(default=None, ge=0, le=5),
     max_delivery_eta: int | None = Query(default=None, ge=0),
+    dish_query: str | None = Query(default=None, min_length=1, max_length=100),
     latitude: float | None = Query(default=None, ge=-90, le=90),
     longitude: float | None = Query(default=None, ge=-180, le=180),
 ) -> list[RestaurantResponse]:
@@ -38,6 +39,7 @@ def search_restaurant_endpoint(
         max_price=max_price,
         min_rating=min_rating,
         max_delivery_eta=max_delivery_eta,
+        dish_query=dish_query,
         latitude=latitude,
         longitude=longitude,
     )
@@ -49,9 +51,14 @@ def get_menu_endpoint(
     session: DbSession,
     veg_type: VegType | None = None,
     max_price: int | None = Query(default=None, ge=0),
+    dish_query: str | None = Query(default=None, min_length=1, max_length=100),
 ) -> RestaurantMenuResponse:
     return commerce.get_menu(
-        session, restaurant_id, veg_type=veg_type, max_price=max_price
+        session,
+        restaurant_id,
+        veg_type=veg_type,
+        max_price=max_price,
+        dish_query=dish_query,
     )
 
 

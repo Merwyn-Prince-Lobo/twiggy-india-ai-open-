@@ -1,16 +1,21 @@
 from collections.abc import Iterator
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import app.main as main_module
 from app.db.database import get_session, init_db
 from app.db.models import (
+    Cart,
     CartItem,
     Diet,
     Dish,
+    Order,
+    OrderStatus,
     OrderConfirmation,
     Restaurant,
     User,
@@ -22,6 +27,7 @@ from app.services.commerce import (
     add_to_cart,
     advance_order_status,
     cancel_order,
+    get_menu,
     place_order,
     preview_order,
     remove_from_cart,
@@ -74,6 +80,44 @@ def test_add_cart_checks_allergens_and_diet(session: Session) -> None:
     nonveg_user = _new_user(session, diet=Diet.veg)
     with pytest.raises(ServiceError, match="vegetarian diet"):
         add_to_cart(session, nonveg_user.id, "D0002")
+
+
+def test_existing_user_allergen_aliases_remain_enforced(session: Session) -> None:
+    user = _new_user(session, diet=Diet.veg, allergens=["peanuts"])
+    peanut_dish = next(
+        dish
+        for dish in session.scalars(
+            select(Dish).where(Dish.veg_type == VegType.veg)
+        )
+        if "peanut" in dish.allergens and dish.restaurant.is_open
+    )
+
+    with pytest.raises(ServiceError, match="peanut"):
+        add_to_cart(session, user.id, peanut_dish.id)
+
+
+def test_placeholder_allergens_do_not_block_cart_items(session: Session) -> None:
+    user = _new_user(
+        session,
+        diet=Diet.veg,
+        allergens=["", "-", " NONE "],
+    )
+    peanut_dish = next(
+        dish
+        for dish in session.scalars(
+            select(Dish).where(Dish.veg_type == VegType.veg)
+        )
+        if "peanut" in dish.allergens and dish.restaurant.is_open
+    )
+
+    add_to_cart(session, user.id, peanut_dish.id)
+
+    assert session.scalar(
+        select(CartItem).join(Cart).where(
+            Cart.user_id == user.id,
+            CartItem.dish_id == peanut_dish.id,
+        )
+    ) is not None
 
 
 def test_jain_and_eggetarian_diet_constraints(session: Session) -> None:
@@ -147,6 +191,47 @@ def test_confirmation_is_voided_after_cart_changes(session: Session) -> None:
             preview["confirmation_id"],
             user_confirmed=True,
         )
+
+
+def test_add_to_cart_remove_flag_supports_edits_and_restaurant_switches(
+    session: Session,
+) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001", quantity=3)
+    preview = preview_order(session, user.id)
+
+    removed = add_to_cart(session, user.id, "D0001", remove=True)
+    assert removed["items"] == []
+    confirmation = session.get(OrderConfirmation, preview["confirmation_id"])
+    assert confirmation is not None
+    assert confirmation.used_at is not None
+    with pytest.raises(ConflictError, match="expired or has already been used"):
+        place_order(
+            session,
+            user.id,
+            preview["confirmation_id"],
+            user_confirmed=True,
+        )
+
+    resized = add_to_cart(session, user.id, "D0001", quantity=2)
+    assert resized["items"][0]["quantity"] == 2
+    replacement = session.scalar(
+        select(Dish)
+        .join(Restaurant)
+        .where(
+            Restaurant.is_open.is_(True),
+            Dish.veg_type == VegType.veg,
+            Dish.restaurant_id != "R001",
+        )
+        .order_by(Dish.id)
+    )
+    assert replacement is not None
+    with pytest.raises(ConflictError, match="Remove the current restaurant"):
+        add_to_cart(session, user.id, replacement.id)
+
+    add_to_cart(session, user.id, "D0001", remove=True)
+    switched = add_to_cart(session, user.id, replacement.id)
+    assert [item["dish_id"] for item in switched["items"]] == [replacement.id]
 
 
 def test_removing_cart_item_voids_preview(session: Session) -> None:
@@ -259,6 +344,53 @@ def test_order_operations_are_scoped_to_the_owner(session: Session) -> None:
     assert cancel_order(session, owner.id, order["id"])["status"] == "CANCELLED"
 
 
+def test_background_simulator_advances_placed_order_to_delivered(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = _new_user(session, diet=Diet.veg)
+    add_to_cart(session, user.id, "D0001")
+    preview = preview_order(session, user.id)
+    order = place_order(
+        session,
+        user.id,
+        preview["confirmation_id"],
+        user_confirmed=True,
+    )
+    session.commit()
+    test_factory = sessionmaker(
+        bind=session.get_bind(),
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    monkeypatch.setenv("ORDER_SIMULATOR_INTERVAL_SECONDS", "0.01")
+    monkeypatch.setattr(main_module, "SessionLocal", test_factory)
+    app = main_module.create_app()
+    assert app.state.order_simulator_interval_seconds == 0.01
+
+    status = OrderStatus.placed
+    with TestClient(app):
+        for _ in range(100):
+            with test_factory() as check_session:
+                saved_order = check_session.get(Order, order["id"])
+                assert saved_order is not None
+                status = saved_order.status
+            if status is OrderStatus.delivered:
+                break
+            time.sleep(0.01)
+
+    assert status is OrderStatus.delivered
+
+
+def test_order_simulator_rejects_invalid_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ORDER_SIMULATOR_INTERVAL_SECONDS", "nan")
+
+    with pytest.raises(ValueError, match="positive finite number"):
+        main_module.create_app()
+
+
 def test_restaurant_search_uses_dish_and_distance_filters(session: Session) -> None:
     restaurant = session.get(Restaurant, "R001")
     assert restaurant is not None
@@ -276,6 +408,109 @@ def test_restaurant_search_uses_dish_and_distance_filters(session: Session) -> N
     assert selected["delivery_eta_minutes"] >= 10
     with pytest.raises(ServiceError, match="coordinates"):
         search_restaurants(session, max_delivery_eta=30)
+
+
+def test_eta_uses_average_city_restaurant_coordinates_without_user_coords(
+    session: Session,
+) -> None:
+    city_coordinates = session.execute(
+        select(Restaurant.latitude, Restaurant.longitude).where(
+            Restaurant.city == "Bengaluru"
+        )
+    ).all()
+    assert city_coordinates
+    center_latitude = sum(float(latitude) for latitude, _ in city_coordinates) / len(
+        city_coordinates
+    )
+    center_longitude = sum(
+        float(longitude) for _, longitude in city_coordinates
+    ) / len(city_coordinates)
+
+    inferred = search_restaurants(
+        session,
+        city="Bengaluru",
+        max_delivery_eta=300,
+    )
+    expected = search_restaurants(
+        session,
+        city="Bengaluru",
+        max_delivery_eta=300,
+        latitude=center_latitude,
+        longitude=center_longitude,
+    )
+
+    assert inferred
+    assert [
+        (item["id"], item["delivery_eta_minutes"]) for item in inferred
+    ] == [(item["id"], item["delivery_eta_minutes"]) for item in expected]
+    assert search_restaurants(
+        session,
+        city="Bengaluru",
+        max_delivery_eta=1,
+    ) == []
+    with pytest.raises(ServiceError, match="known city"):
+        search_restaurants(session, max_delivery_eta=30)
+
+
+def test_city_alias_and_dessert_price_eta_filters(session: Session) -> None:
+    dessert_restaurant = session.scalar(
+        select(Restaurant)
+        .where(
+            Restaurant.city == "Bengaluru",
+            Restaurant.cuisine == "Desserts",
+            Restaurant.is_open.is_(True),
+        )
+        .order_by(Restaurant.id)
+    )
+    assert dessert_restaurant is not None
+    dessert = session.scalar(
+        select(Dish)
+        .where(Dish.restaurant_id == dessert_restaurant.id)
+        .order_by(Dish.price)
+    )
+    assert dessert is not None
+    coordinates = {
+        "latitude": float(dessert_restaurant.latitude),
+        "longitude": float(dessert_restaurant.longitude),
+    }
+
+    alias_results = search_restaurants(
+        session,
+        city="Bangalore",
+        cuisine="Desserts",
+        dish_query=dessert.name,
+        max_price=dessert.price,
+        max_delivery_eta=180,
+        **coordinates,
+    )
+    canonical_results = search_restaurants(
+        session,
+        city="Bengaluru",
+        cuisine="Desserts",
+        dish_query=dessert.name,
+        max_price=dessert.price,
+        max_delivery_eta=180,
+        **coordinates,
+    )
+
+    assert [item["id"] for item in alias_results] == [
+        item["id"] for item in canonical_results
+    ]
+    assert dessert_restaurant.id in {item["id"] for item in alias_results}
+    assert all(item["delivery_eta_minutes"] <= 180 for item in alias_results)
+    menu = get_menu(
+        session,
+        dessert_restaurant.id,
+        max_price=dessert.price,
+        dish_query=dessert.name,
+    )
+    assert menu["dishes"]
+    assert all(item["price"] <= dessert.price for item in menu["dishes"])
+    assert any(item["name"] == dessert.name for item in menu["dishes"])
+    assert all(
+        dessert.name.casefold() in item["name"].casefold()
+        for item in menu["dishes"]
+    )
 
 
 def test_rest_api_exposes_catalog_and_maps_service_errors(session: Session) -> None:

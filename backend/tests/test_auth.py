@@ -3,12 +3,12 @@ import asyncio
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.database import get_session, init_db
-from app.db.models import Diet, User
+from app.db.models import Diet, Restaurant, User
 from app.db.seed import seed_database
 from app.main import create_app
 import app.mcp_server.server as mcp_server_module
@@ -85,6 +85,54 @@ def test_mcp_endpoint_rejects_requests_without_bearer_auth(
     assert "bearer" in response.headers.get("www-authenticate", "").casefold()
 
 
+def test_mcp_transport_security_uses_configured_hosts_and_origins(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MCP_ALLOWED_HOSTS", "allowed.example.test")
+    monkeypatch.setenv("MCP_ALLOWED_ORIGINS", "https://ui.example.test")
+    user = _new_user(session, "transport-security@example.test")
+    session.commit()
+    monkeypatch.setattr(
+        mcp_server_module,
+        "SessionLocal",
+        sessionmaker(bind=session.get_bind(), expire_on_commit=False),
+    )
+    authorization = f"Bearer {issue_access_token(user.id)}"
+    app = create_app()
+
+    with TestClient(app, base_url="http://allowed.example.test") as client:
+        allowed = client.get(
+            "/mcp",
+            headers={
+                "Authorization": authorization,
+                "Origin": "https://ui.example.test",
+                "MCP-Protocol-Version": "2026-01-01",
+            },
+        )
+        bad_host = client.get(
+            "/mcp",
+            headers={
+                "Authorization": authorization,
+                "Host": "blocked.example.test",
+                "Origin": "https://ui.example.test",
+                "MCP-Protocol-Version": "2026-01-01",
+            },
+        )
+        bad_origin = client.get(
+            "/mcp",
+            headers={
+                "Authorization": authorization,
+                "Origin": "https://blocked.example.test",
+                "MCP-Protocol-Version": "2026-01-01",
+            },
+        )
+
+    assert allowed.status_code not in {401, 403, 421}
+    assert bad_host.status_code == 421
+    assert bad_origin.status_code == 403
+
+
 def test_mcp_verifies_bearer_and_publishes_typed_tools(
     session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -119,7 +167,19 @@ def test_mcp_verifies_bearer_and_publishes_typed_tools(
         "user_confirmed",
     } <= set(tools_by_name["place_order"].input_schema["required"])
     assert "max_total" in tools_by_name["add_to_cart"].input_schema["properties"]
+    assert "remove" in tools_by_name["add_to_cart"].input_schema["properties"]
     assert "max_total" in tools_by_name["preview_order"].input_schema["properties"]
+    assert {
+        "cuisine",
+        "dish_query",
+        "max_price",
+        "max_delivery_eta",
+    } <= set(tools_by_name["search_restaurants"].input_schema["properties"])
+    assert {
+        "dish_query",
+        "max_price",
+        "veg_type",
+    } <= set(tools_by_name["get_menu"].input_schema["properties"])
     assert (
         "description"
         not in tools_by_name["search_restaurants"]
@@ -136,7 +196,7 @@ def test_mcp_verifies_bearer_and_publishes_typed_tools(
 def test_eval_token_contract_creates_fresh_profile_users(session: Session) -> None:
     payload = {
         "diet": "eggetarian",
-        "allergens": ["peanut"],
+        "allergens": ["peanuts", "groundnut"],
         "city": "Bengaluru",
         "budget": 500,
     }
@@ -158,6 +218,17 @@ def test_eval_token_contract_creates_fresh_profile_users(session: Session) -> No
     assert user.default_budget == 500
 
 
+def test_city_directory_uses_distinct_database_cities(session: Session) -> None:
+    with _client(session) as client:
+        response = client.get("/api/cities")
+
+    expected = sorted(
+        session.scalars(select(Restaurant.city).distinct()).all()
+    )
+    assert response.status_code == 200
+    assert response.json() == expected
+
+
 def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
     with _client(session) as client:
         signup = client.post(
@@ -168,7 +239,7 @@ def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
                 "address": "1 Test Road",
                 "city": "Bengaluru",
                 "diet": "jain",
-                "allergens": ["peanut"],
+                "allergens": ["peanut", "-", " NONE ", " "],
                 "default_budget": 650,
             },
         )
@@ -182,8 +253,9 @@ def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
             headers={"Authorization": f"Bearer {token}"},
             json={
                 "address": "2 Test Road",
+                "city": "Bangalore",
                 "diet": "veg",
-                "allergens": [],
+                "allergens": ["-", " none ", ""],
                 "default_budget": 700,
             },
         )
@@ -207,14 +279,50 @@ def test_signup_login_and_profile_use_bearer_token(session: Session) -> None:
     assert user.password_hash != "correct horse battery staple"
     assert profile.status_code == 200
     assert profile.json()["diet"] == "jain"
+    assert profile.json()["allergens"] == ["peanut"]
     assert profile.json()["default_budget"] == 650
     assert updated_profile.status_code == 200
     assert updated_profile.json()["address"] == "2 Test Road"
+    assert updated_profile.json()["city"] == "Bengaluru"
     assert updated_profile.json()["diet"] == "veg"
     assert updated_profile.json()["allergens"] == []
     assert updated_profile.json()["default_budget"] == 700
     assert login.status_code == 200
     assert wrong_password.status_code == 401
+
+
+def test_existing_user_allergen_aliases_are_normalized_in_profile(
+    session: Session,
+) -> None:
+    user = _new_user(session, "legacy-allergens@example.test")
+    user.allergens = ["nuts", "lactose"]
+    session.flush()
+    headers = {"Authorization": f"Bearer {issue_access_token(user.id)}"}
+
+    with _client(session) as client:
+        response = client.get("/api/profile", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["allergens"] == ["tree_nut", "peanut", "dairy"]
+
+
+def test_signup_rejects_unknown_allergens_with_clear_error(
+    session: Session,
+) -> None:
+    with _client(session) as client:
+        response = client.post(
+            "/api/auth/signup",
+            json={
+                "email": "unknown-allergen@example.test",
+                "password": "correct horse battery staple",
+                "diet": "veg",
+                "allergens": ["pollen"],
+                "default_budget": 500,
+            },
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"].startswith("Unknown allergen 'pollen'")
 
 
 def test_user_cannot_read_or_change_another_users_cart_or_order(

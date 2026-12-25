@@ -9,7 +9,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db.models import Diet, User
+from app.services.cities import canonical_city
 from app.services.errors import ConflictError, UnauthorizedError
+from app.services.preferences import normalize_allergens
 
 JWT_ISSUER = os.getenv("JWT_ISSUER") or "http://127.0.0.1:8000"
 MCP_RESOURCE_URL = (
@@ -74,7 +76,7 @@ def create_eval_token(
 ) -> str:
     user = User(
         diet=diet,
-        allergens=allergens,
+        allergens=normalize_allergens(allergens),
         city=city,
         default_budget=budget,
     )
@@ -102,9 +104,9 @@ def register_user(
         email=normalized_email,
         password_hash=PASSWORD_HASHER.hash(password),
         address=address,
-        city=city,
+        city=canonical_city(session, city),
         diet=diet,
-        allergens=allergens,
+        allergens=normalize_allergens(allergens),
         default_budget=default_budget,
     )
     session.add(user)

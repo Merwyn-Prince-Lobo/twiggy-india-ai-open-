@@ -6,7 +6,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.db.models import (
@@ -24,7 +24,9 @@ from app.db.models import (
     User,
     VegType,
 )
+from app.services.cities import canonical_city
 from app.services.errors import ConflictError, NotFoundError, ServiceError
+from app.services.preferences import normalize_allergens
 
 ORDER_PROGRESS = (
     OrderStatus.placed,
@@ -75,7 +77,9 @@ def _assert_dish_allowed(user: User, dish: Dish) -> None:
     ):
         raise ServiceError("Dish is not Jain-friendly")
 
-    restricted = {allergen.casefold() for allergen in user.allergens}
+    restricted = {
+        allergen.casefold() for allergen in normalize_allergens(user.allergens)
+    }
     found = restricted.intersection(
         allergen.casefold() for allergen in dish.allergens
     )
@@ -148,6 +152,21 @@ def _distance_km(
     return 2 * earth_radius_km * math.asin(math.sqrt(min(1, haversine)))
 
 
+def _city_center_coordinates(
+    session: Session, city: str
+) -> tuple[float, float]:
+    latitude, longitude = session.execute(
+        select(func.avg(Restaurant.latitude), func.avg(Restaurant.longitude)).where(
+            Restaurant.city.ilike(city)
+        )
+    ).one()
+    if latitude is None or longitude is None:
+        raise ServiceError(
+            "Delivery ETA filtering requires coordinates or a city with restaurant locations"
+        )
+    return float(latitude), float(longitude)
+
+
 def search_restaurants(
     session: Session,
     *,
@@ -157,19 +176,32 @@ def search_restaurants(
     max_price: int | None = None,
     min_rating: float | None = None,
     max_delivery_eta: int | None = None,
+    dish_query: str | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
 ) -> list[dict[str, Any]]:
     if (latitude is None) != (longitude is None):
         raise ServiceError("Latitude and longitude must be supplied together")
+    city_filter = canonical_city(session, city)
     if max_delivery_eta is not None and latitude is None:
-        raise ServiceError("Delivery ETA filtering requires delivery coordinates")
+        if city_filter is None:
+            raise ServiceError(
+                "Delivery ETA filtering requires coordinates or a known city"
+            )
+        latitude, longitude = _city_center_coordinates(session, city_filter)
 
     statement = select(Restaurant).where(Restaurant.is_open.is_(True))
     if city is not None:
-        statement = statement.where(Restaurant.city.ilike(city))
+        if city_filter is None:
+            return []
+        statement = statement.where(Restaurant.city.ilike(city_filter))
     if cuisine is not None:
         statement = statement.where(Restaurant.cuisine.ilike(cuisine))
+    if dish_query is not None and dish_query.strip():
+        matching_restaurants = select(Dish.restaurant_id).where(
+            Dish.name.ilike(f"%{dish_query.strip()}%")
+        )
+        statement = statement.where(Restaurant.id.in_(matching_restaurants))
     if min_rating is not None:
         statement = statement.where(Restaurant.rating >= min_rating)
     restaurants = session.scalars(statement.order_by(Restaurant.id)).all()
@@ -181,8 +213,16 @@ def search_restaurants(
             dish_statement = dish_statement.where(Dish.veg_type == veg_type)
         if max_price is not None:
             dish_statement = dish_statement.where(Dish.price <= max_price)
+        if dish_query is not None and dish_query.strip():
+            dish_statement = dish_statement.where(
+                Dish.name.ilike(f"%{dish_query.strip()}%")
+            )
         dishes = session.scalars(dish_statement).all()
-        if (veg_type is not None or max_price is not None) and not dishes:
+        if (
+            veg_type is not None
+            or max_price is not None
+            or (dish_query is not None and dish_query.strip())
+        ) and not dishes:
             continue
 
         eta: int | None = None
@@ -226,6 +266,7 @@ def get_menu(
     *,
     veg_type: VegType | None = None,
     max_price: int | None = None,
+    dish_query: str | None = None,
 ) -> dict[str, Any]:
     restaurant = _get_restaurant(session, restaurant_id)
     statement = select(Dish).where(Dish.restaurant_id == restaurant_id)
@@ -233,6 +274,8 @@ def get_menu(
         statement = statement.where(Dish.veg_type == veg_type)
     if max_price is not None:
         statement = statement.where(Dish.price <= max_price)
+    if dish_query is not None and dish_query.strip():
+        statement = statement.where(Dish.name.ilike(f"%{dish_query.strip()}%"))
     dishes = session.scalars(statement.order_by(Dish.id)).all()
     return {
         "restaurant": {
@@ -268,11 +311,14 @@ def add_to_cart(
     quantity: int = 1,
     *,
     max_total: int | None = None,
+    remove: bool = False,
 ) -> dict[str, Any]:
     if quantity < 1:
         raise ServiceError("Quantity must be at least one")
     if max_total is not None and max_total < 0:
         raise ServiceError("Maximum total cannot be negative")
+    if remove:
+        return remove_from_cart(session, user_id, dish_id)
     user = _get_user(session, user_id)
     dish = session.get(Dish, dish_id)
     if dish is None:

@@ -44,8 +44,25 @@ def init_db(target_engine: Engine = engine) -> None:
                             "UPDATE users SET default_budget = budget"
                         )
     Base.metadata.create_all(bind=target_engine)
+    inspector = inspect(target_engine)
+    if inspector.has_table("genie_messages"):
+        message_columns = {
+            column["name"] for column in inspector.get_columns("genie_messages")
+        }
+        if "provider_data" not in message_columns:
+            with target_engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "ALTER TABLE genie_messages ADD COLUMN provider_data JSON"
+                )
 
 
 def get_session() -> Generator[Session, None, None]:
-    with SessionLocal.begin() as session:
+    session = SessionLocal()
+    try:
         yield session
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        session.close()

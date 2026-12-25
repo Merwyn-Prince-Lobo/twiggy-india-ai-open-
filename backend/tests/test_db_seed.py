@@ -123,6 +123,42 @@ def test_sqlite_init_migrates_legacy_budget_column() -> None:
     test_engine.dispose()
 
 
+def test_sqlite_init_adds_provider_data_to_saved_genie_messages() -> None:
+    test_engine = create_engine("sqlite://")
+    with test_engine.begin() as connection:
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE genie_conversations (
+                id VARCHAR(36) PRIMARY KEY,
+                user_id VARCHAR(36) NOT NULL,
+                pending_confirmation_id VARCHAR(36),
+                pending_total INTEGER,
+                pending_stage VARCHAR(32),
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            )
+            """
+        )
+        connection.exec_driver_sql(
+            """
+            CREATE TABLE genie_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id VARCHAR(36) NOT NULL,
+                role VARCHAR(16) NOT NULL,
+                content TEXT NOT NULL,
+                created_at DATETIME NOT NULL
+            )
+            """
+        )
+
+    init_db(test_engine)
+
+    assert "provider_data" in {
+        column["name"] for column in inspect(test_engine).get_columns("genie_messages")
+    }
+    test_engine.dispose()
+
+
 def test_schema_includes_commerce_and_confirmation_tables(session: Session) -> None:
     table_names = inspect(session.get_bind()).get_table_names()
     inspector = inspect(session.get_bind())

@@ -56,7 +56,7 @@ tool discovery and a high-value order.
 
 Next: Phase 4 — Genie backend and web UI.
 
-## Phase 4: Genie backend and web UI (implemented; live Gemini limited)
+## Phase 4: Genie backend and web UI (implemented; live Gemini verified)
 
 - Selected Gemini with `LLM_API_KEY` and configurable `LLM_MODEL`; dotenv
   loads `backend/.env`, and an empty `DATABASE_URL` uses local SQLite.
@@ -68,27 +68,93 @@ Next: Phase 4 — Genie backend and web UI.
 - Explicit per-request spending limits are enforced by commerce services.
   `place_order` is kept out of model tools and can only be called after a later
   user confirmation; orders over ₹2,000 need a separate second confirmation.
+- Fixed the 400-prone follow-up history: text-only transcript reconstruction
+  discarded Gemini function-call/response parts and thought signatures. These
+  parts and provider call IDs are now persisted and restored when a saved
+  conversation is reloaded; existing databases receive a nullable JSON
+  metadata column. Legacy transcripts never stored these parts, so their
+  missing tool history cannot be reconstructed.
+- Gemini provider error bodies are logged server-side after redacting the
+  configured API key; clients receive mapped safe messages, never the provider
+  body. Known 429 quota periods and 503 availability failures are distinguished.
+- Added safe per-minute/daily quota messages and retryable 503 messages, with
+  bounded 503 backoff only before any text has streamed. Reduced redundant
+  model calls after order previews and shortened the system instruction without
+  relaxing any order, diet, allergen, budget, or untrusted-data guardrails.
 - Fixed the two frontend navigation lint errors.
+- Added database-backed city choices for signup and profile, canonicalized the
+  Bangalore alias to Bengaluru, and persist a city mentioned in chat. Genie
+  supplies the profile city on restaurant searches and only sends delivery-ETA
+  filters when profile coordinates are available.
+- Added dish-name, diet, price, and ETA filtering to the existing MCP search
+  and menu tools. Reuse identical read results and the cart returned from
+  `add_to_cart`; Genie no longer needs a follow-up `view_cart` call to report
+  the updated cart.
+- The final allowed model round has no tools and returns a safe persisted text
+  response if the model does not finish. Empty, `-`, and `none` allergen
+  placeholders normalize to an empty list. Chat errors are displayed in the
+  chat rather than in the profile save notice.
+- Throttle Gemini requests, including retries, at 10 per minute; eval chat
+  requests are also capped at 10 per minute by default.
+- The latest stable Flash-Lite available from the live model list was
+  `gemini-3.5-flash-lite`; Google's model documentation marks it stable and
+  explicitly supports function calling. Changed only `LLM_MODEL` in
+  `backend/.env` to this model; kept all other local configuration untouched.
 
-Verification: backend suite passed (38 tests); `npm run lint` and `npm run
-build` passed. A real Gemini function-call request returned one tool call, but
-its follow-up received a provider 503. A real Genie chat request returned a
-retryable provider error; a successful user-facing Gemini chat is not yet
-verified.
+Verification before the latest city/search changes: backend suite passed (49
+tests); eval tests passed (3 tests); `npm run lint` and `npm run build` passed.
+Mock tests cover history reload, provider error redaction/status
+classification, 503 backoff, and the order guardrails.
 
-## Phase 5: Resumable evals (implemented; partial provider-limited run)
+One live chat smoke with `gemini-3.5-flash-lite` obtained an eval token, then
+completed two model-issued MCP tool calls and received both results. It failed
+before returning a final answer: SQLAlchemy raised `InvalidRequestError` when
+the next model turn tried to persist its assistant message. The cause was
+`get_session()` wrapping the whole response in `SessionLocal.begin()` while
+Genie's multi-turn stream explicitly commits between tool rounds. Changed the
+dependency to own a regular session, roll back on exceptions, commit on normal
+completion, and close it; a fake-model integration regression now completes
+multiple rounds and verifies saved messages. A post-fix real chat then completed
+with a final assistant response and `done`, after six MCP tool calls/results.
+
+## Phase 5: Resumable evals (implemented; fresh 25-intent run completed)
 
 - Added `evals/run_eval.py` for 40 sample intents; it defaults to the first 25,
   records task checks, constraint violations, tool calls, latency, and a
   configured free-tier cost estimate.
-- Results are appended and flushed to the ignored `evals/results.jsonl`
-  checkpoint. The script resumes completed work, throttles requests, and uses
-  bounded backoff for 429 responses only when no mutating tool ran.
-- Latest run selected 25 intents, completed 1, and paused on a retryable model
-  limit at intent 2. Partial metrics: task success 0/1, constraint-violating
-  intents 0, average tool calls 6.00, average latency 45.73 seconds, and
-  estimated free-tier cost $0.0000. The remaining 23 intents were not run.
-  These heuristics and partial results are not a full quality score.
+- The request throttle is configurable with `--requests-per-minute` (default
+  10). Results include the model and use model-specific append-only checkpoints;
+  mismatched or legacy checkpoints are rejected, preserving older files.
+- Existing `evals/results.jsonl` has 1 completed intent and 1 retryable failure
+  out of a 25-intent selection: 0/1 task success, 0 constraint-violating
+  intents, 6.00 average tool calls, 45.73 seconds average latency, and
+  $0.0000 estimated free-tier cost. This old file has no model field, so its
+  model is unrecorded and the metrics are historical only.
+- After the post-fix live chat succeeded, ran all 25 intents using a fresh,
+  model-specific `evals/results-gemini-3.5-flash-lite.jsonl` checkpoint at
+  5 requests/minute. Results: 25/25 completed, 5/25 task success, 0
+  constraint-violating intents, 0.84 average tool calls, 11.61 seconds average
+  latency, and $0.0000 estimated free-tier cost. This is a heuristic score, not
+  account billing data or proof that every behavior is satisfactory.
+- One recorded failure was intent 5: the `asks_again_above_2000` task check
+  failed; the run had no constraint violations. The separate live persistence
+  failure was fixed in `get_session()` and covered by a multi-round fake-model
+  regression; no sample-specific behavior was added.
+- After the city/search/cart optimizations, ran another 25 intents at 10
+  requests/minute to the fresh, ignored
+  `evals/results-gemini-3.5-flash-lite-city-filter.jsonl` checkpoint. Results:
+  25/25 completed, 15/25 task success, 0 constraint-violating intents, 3.32
+  average tool calls, 23.99 seconds average latency, and $0.0000 configured
+  free-tier estimate. Intent 5 (`order 10 paneer biryanis for the office`)
+  again failed the `asks_again_above_2000` evaluator check, but the run
+  recorded no order placement or constraint violation for it. The two-step
+  confirmation requirement remains in the service/MCP code and has dedicated
+  tests; no sample intent was special-cased.
+- The task-success score increased from 5/25 to 15/25, while average tool calls
+  rose from 0.84 to 3.32 and average latency from 11.61 to 23.99 seconds. The
+  first 25 eval intents do not include a Bangalore request, so the city alias
+  and tool-limit behavior is covered by focused regression tests, not this live
+  eval.
 
 ## Phase 6: Documentation and deployment configuration
 
@@ -106,13 +172,19 @@ verified.
   eggetarian, request budgets, preview expiry/reuse/cart changes, and both
   confirmation gates. A fake-LLM prompt-injection regression test confirms an
   injected restaurant name remains tool data and cannot trigger `place_order`.
+- New regression tests cover database-derived city options, Bangalore alias
+  persistence, city/price/ETA search filters, placeholder allergens, cart
+  snapshot reuse, and the final tool-free round. Latest validation passed all
+  56 backend tests, all 3 eval tests, web lint, and production build. A live
+  API check returned six database cities and saved a profile city change while
+  normalizing placeholder allergens to empty.
 - An external MCP client discovered exactly eight tools and completed an order
   above ₹2,000 using only MCP commerce calls: the first confirmation returned
   `AWAITING_HIGH_VALUE_CONFIRMATION`, a later second call placed it, and
   `track_order` returned `PLACED`. No restaurant descriptions were exposed.
-- Root `.env.example` contains empty values; `backend/.env` is ignored and was
-  not read or printed. `web/.env.local` is absent. No commit, push, deployment,
-  or billing action was performed.
+- Root `.env.example` contains empty values; `backend/.env` is ignored, and no
+  key value was displayed, copied, or committed. `web/.env.local` is absent.
+  No commit, push, deployment, or billing action was performed.
 
 ## How to run
 
@@ -141,7 +213,7 @@ is running:
 ```powershell
 Set-Location .\backend
 uv run python -m pytest
-uv run python ..\evals\run_eval.py --limit 25
+uv run python ..\evals\run_eval.py --limit 25 --requests-per-minute 10
 Set-Location ..\web
 npm run lint
 npm run build
@@ -149,10 +221,15 @@ npm run build
 
 ## Remaining limitations and manual steps
 
-- Retry the eval after Gemini provider limits clear; the checkpoint preserves
-  completed intents and the retryable intent.
-- Verify one successful user-facing Gemini chat and review the partial eval
-  results before treating Phase 5 as complete.
+- Port 8000 was already occupied by a pre-existing process, so it was left
+  untouched. The temporary validation server on port 8001 was stopped. Restart
+  the existing server to load the new model setting, or use `--port 8001` and
+  set the eval `--base-url` to that port.
+- Review the latest 15/25 heuristic task success and the remaining intent 5
+  high-value confirmation check. The latest aggregate used more tool calls and
+  latency than the earlier run; investigate both the remaining task checks and
+  call efficiency. Preserve all service guardrails and use a fresh checkpoint
+  for any further live run.
 - If Docker is installed, validate the configuration with
   `docker compose up --build`; this was not possible in the current environment.
 - Review the UI manually at `http://localhost:3000`, then choose and create any

@@ -68,18 +68,31 @@ def genie_chat_endpoint(
             httpx2.HTTPError,
         ) as error:
             logger.error("Genie chat turn failed (%s)", type(error).__name__)
+            provider_error = (
+                error if isinstance(error, LlmProviderError) else None
+            )
             yield _sse(
                 {
                     "type": "error",
-                    "detail": str(error),
+                    "detail": (
+                        provider_error.user_message
+                        if provider_error is not None
+                        else str(error)
+                    ),
                     "provider_status_code": (
-                        error.status_code
-                        if isinstance(error, LlmProviderError)
+                        provider_error.status_code
+                        if provider_error is not None
+                        else None
+                    ),
+                    "rate_limit_period": (
+                        provider_error.rate_limit_period
+                        if provider_error is not None
                         else None
                     ),
                     "retryable": (
-                        isinstance(error, LlmProviderError)
-                        and error.status_code == 429
+                        provider_error.retryable
+                        if provider_error is not None
+                        else False
                     ),
                 }
             )
