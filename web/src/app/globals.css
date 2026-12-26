@@ -705,7 +705,7 @@ a {
 
 .cart-item {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
 }
 
@@ -743,6 +743,44 @@ a {
 
 .line-total {
   white-space: nowrap;
+}
+
+.cart-item-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+}
+
+.cart-item-action {
+  display: grid;
+  width: 25px;
+  height: 25px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--green);
+  background: #fff;
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.cart-item-action.remove {
+  color: var(--orange-dark);
+}
+
+.cart-item-action:hover:not(:disabled) {
+  border-color: currentColor;
+}
+
+.cart-item-action:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 2px;
+}
+
+.cart-item-action:disabled {
+  cursor: wait;
+  opacity: 0.5;
 }
 
 .cart-total {

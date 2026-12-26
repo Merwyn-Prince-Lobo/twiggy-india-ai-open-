@@ -85,6 +85,33 @@ def test_mcp_endpoint_rejects_requests_without_bearer_auth(
     assert "bearer" in response.headers.get("www-authenticate", "").casefold()
 
 
+def test_web_cors_uses_configured_origin(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WEB_ORIGINS", "https://ui.example.test")
+
+    with _client(session) as client:
+        allowed = client.options(
+            "/api/cities",
+            headers={
+                "Origin": "https://ui.example.test",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        blocked = client.options(
+            "/api/cities",
+            headers={
+                "Origin": "https://blocked.example.test",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == "https://ui.example.test"
+    assert "access-control-allow-origin" not in blocked.headers
+
+
 def test_mcp_transport_security_uses_configured_hosts_and_origins(
     session: Session,
     monkeypatch: pytest.MonkeyPatch,

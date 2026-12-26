@@ -102,6 +102,7 @@ export default function Home() {
   const [activities, setActivities] = useState<Activity[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
   const [cartNotice, setCartNotice] = useState("");
+  const [cartActionDishId, setCartActionDishId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -167,6 +168,38 @@ export default function Home() {
       setCartNotice("");
     } catch (error) {
       setCartNotice(error instanceof Error ? error.message : "Could not load cart");
+    }
+  }
+
+  async function changeCartItem(
+    dishId: string,
+    action: "add" | "remove",
+  ) {
+    if (!token) {
+      return;
+    }
+    setCartActionDishId(dishId);
+    setCartNotice("");
+    try {
+      const next = await apiRequest<Cart>(
+        action === "add"
+          ? "/api/cart/items"
+          : `/api/cart/items/${encodeURIComponent(dishId)}`,
+        token,
+        action === "add"
+          ? {
+              method: "POST",
+              body: JSON.stringify({ dish_id: dishId, quantity: 1 }),
+            }
+          : { method: "DELETE" },
+      );
+      setCart(next);
+    } catch (error) {
+      setCartNotice(
+        error instanceof Error ? error.message : "Could not update cart",
+      );
+    } finally {
+      setCartActionDishId(null);
     }
   }
 
@@ -754,6 +787,28 @@ export default function Home() {
                     <strong className="line-total">
                       {formatRupees(item.line_total)}
                     </strong>
+                    <div className="cart-item-actions">
+                      <button
+                        aria-label={`Add one ${item.name}`}
+                        className="cart-item-action"
+                        disabled={cartActionDishId !== null}
+                        onClick={() => void changeCartItem(item.dish_id, "add")}
+                        title="Add one"
+                        type="button"
+                      >
+                        +
+                      </button>
+                      <button
+                        aria-label={`Remove ${item.name} from cart`}
+                        className="cart-item-action remove"
+                        disabled={cartActionDishId !== null}
+                        onClick={() => void changeCartItem(item.dish_id, "remove")}
+                        title="Remove from cart"
+                        type="button"
+                      >
+                        ×
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -762,7 +817,8 @@ export default function Home() {
                 <strong>{formatRupees(cart.subtotal)}</strong>
               </div>
               <p className="cart-hint">
-                Ask Genie to change quantities, swap dishes, or preview your order.
+                Use + to add one more or × to remove a dish. You can also ask Genie
+                to change quantities or swap dishes.
               </p>
             </>
           )}

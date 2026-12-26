@@ -225,11 +225,9 @@ npm run build
   untouched. The temporary validation server on port 8001 was stopped. Restart
   the existing server to load the new model setting, or use `--port 8001` and
   set the eval `--base-url` to that port.
-- Review the latest 15/25 heuristic task success and the remaining intent 5
-  high-value confirmation check. The latest aggregate used more tool calls and
-  latency than the earlier run; investigate both the remaining task checks and
-  call efficiency. Preserve all service guardrails and use a fresh checkpoint
-  for any further live run.
+- Historical note: the city/filter eval scored 15/25 and had an unresolved
+  intent 5 high-value confirmation check. The newer MCP-hardening run and its
+  findings are recorded below.
 - If Docker is installed, validate the configuration with
   `docker compose up --build`; this was not possible in the current environment.
 - Review the UI manually at `http://localhost:3000`, then choose and create any
@@ -238,5 +236,111 @@ npm run build
 Suggested commit messages:
 
 - `feat: add authenticated Genie chat and order confirmations`
+
+## Continued hardening, evaluation, and deployment readiness
+
+- Added MCP-only Streamable HTTP workflow tests using a temporary SQLite
+  database and no LLM. The suite verifies the exact eight tools, allergen
+  aliases, all four diets, budgets, high-value confirmation, closed
+  restaurants, prompt-injection-as-data handling, expired/reused confirmations,
+  cart removal/quantity/restaurant switching, and user isolation.
+- Those MCP tests exposed a real response-boundary defect: expected
+  `ServiceError` exceptions were turned into generic `Error executing tool`
+  messages. The MCP server now maps only expected service errors to
+  `ToolError`, so clients receive the useful message; unexpected exceptions
+  are not swallowed. The allergen workflow test covers this regression.
+- Added a CORS regression test for configured `WEB_ORIGINS`. The API image now
+  uses the hosting platform's `PORT` environment variable, defaulting to 8000
+  for local container use.
+- Verified a README setup from a clean copy with an empty `.env.example` copied
+  to `backend/.env`: an empty `DATABASE_URL` selected local SQLite, seeding
+  exposed six cities, and an eval token authenticated to the expected profile.
+  The token was not printed.
+- Validation after the code changes: backend suite 103 passed; eval-runner unit
+  tests 3 passed; web lint and production build passed. All 24 collected
+  MCP-only workflow cases passed. `git diff --check` passed.
+- A live Gemini smoke chat completed with a final `done` SSE event on a
+  temporary seeded database. One initial PowerShell HTTP-client attempt failed
+  while parsing a noninteractive response and was inconclusive; the Python
+  HTTP-client retry is the verified result. Chat text and tokens were
+  suppressed.
+- Ran one fresh `gemini-3.5-flash-lite` eval at 10 requests/minute, stored in
+  `evals/results-gemini-3.5-flash-lite-mcp-hardening.jsonl`: 25/25 completed,
+  11/25 task-check success, 0 constraint-violating intents, 3.08 average tool
+  calls, 22.67 seconds average latency, and $0.0000 configured free-tier cost
+  estimate (not account billing data). The older result files were preserved.
+- The latest failed checks were intents 1, 2, 5, 7, 8, 9, 10, 11, 15, 16, 17,
+  20, 22, and 23. All recorded `violations` arrays were empty, but the JSONL
+  files do not retain model text or tool traces. Intent 5 expects a
+  second-confirmation request for ten paneer biryanis in Pune; inspection of
+  the actual dataset found no paneer biryani listing in Pune. That check is
+  therefore inapplicable if Genie correctly reports the item is unavailable.
+  No sample-specific exception or weaker check was introduced. Other failed
+  checks cannot be reliably classified from the saved summaries alone.
+- Added `DEPLOY.md` with manual Render/Neon/Vercel free-tier steps and
+  `WALKTHROUGH.md` with the confirmation design, ask/act behavior, and the
+  unresolved evaluator mismatch. No cloud service was deployed. Docker is not
+  installed in this environment, and a live Postgres deployment was not
+  attempted.
+
+## Current run instructions
+
+For local development, keep credentials in `backend/.env`, then in one
+PowerShell terminal run:
+
+```powershell
+Set-Location .\backend
+uv sync
+uv run python -m app.db.seed
+uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+In another terminal:
+
+```powershell
+Set-Location .\web
+npm ci
+Copy-Item .env.example .env.local
+npm run dev
+```
+
+Run verification with `uv run python -m pytest` from `backend/`,
+`uv run python ..\evals\test_run_eval.py` from `backend/`, then `npm run lint`
+and `npm run build` from `web/`. With the backend running, the resumable
+Gemini eval command is:
+
+```powershell
+Set-Location .\backend
+uv run python ..\evals\run_eval.py --limit 25 --requests-per-minute 10
+```
+
+The newest run uses an explicit checkpoint. To resume that file, use:
+
+```powershell
+uv run python ..\evals\run_eval.py --base-url http://127.0.0.1:8000 --limit 25 --requests-per-minute 10 --results ..\evals\results-gemini-3.5-flash-lite-mcp-hardening.jsonl
+```
+
+Use the same model-specific checkpoint to resume after a quota limit. Do not
+mix model results or overwrite the recorded eval files.
+
+## Morning review / manual steps
+
+1. Review the 11/25 heuristic score and the per-intent rows in the new
+   MCP-hardening results file. The result file does not contain transcripts;
+   do not infer specific model behavior from a false check alone.
+2. Decide whether to improve the eval format generically so future failures
+   preserve safe, minimal evidence; do not add sample-specific workarounds or
+   weaken the service gates.
+3. If desired, review `DEPLOY.md` and decide whether to publish the current
+   changes and deploy them yourself. No commit, push, deploy, billing, or
+   payment-method action was taken.
+4. Docker image build and live Postgres seeding remain to be tested when those
+   tools/services are available.
+
+Suggested commit messages:
+
+- `fix: preserve actionable MCP service errors`
+- `test: cover guarded ordering workflows through MCP`
+- `docs: add deployment guide and Genie walkthrough`
 - `test: harden commerce constraints and add resumable Genie evals`
 - `docs: document architecture, local setup, and container configuration`

@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Callable, TypeVar
 
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -19,6 +19,16 @@ from app.api.schemas import (
 from app.db.database import SessionLocal
 from app.db.models import VegType
 from app.services import auth, commerce
+from app.services.errors import ServiceError
+
+T = TypeVar("T")
+
+
+def _call_commerce(operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except ServiceError as error:
+        raise ToolError(str(error)) from error
 
 
 class JwtTokenVerifier(TokenVerifier):
@@ -70,17 +80,19 @@ def search_restaurants(
 ) -> list[McpRestaurantResponse]:
     """Search restaurants once using cuisine (Desserts for dessert), dish, price, diet, rating, and ETA filters."""
     with SessionLocal.begin() as session:
-        results = commerce.search_restaurants(
-            session,
-            city=city,
-            cuisine=cuisine,
-            veg_type=veg_type,
-            max_price=max_price,
-            min_rating=min_rating,
-            max_delivery_eta=max_delivery_eta,
-            dish_query=dish_query,
-            latitude=latitude,
-            longitude=longitude,
+        results = _call_commerce(
+            lambda: commerce.search_restaurants(
+                session,
+                city=city,
+                cuisine=cuisine,
+                veg_type=veg_type,
+                max_price=max_price,
+                min_rating=min_rating,
+                max_delivery_eta=max_delivery_eta,
+                dish_query=dish_query,
+                latitude=latitude,
+                longitude=longitude,
+            )
         )
     return [McpRestaurantResponse.model_validate(result) for result in results]
 
@@ -93,12 +105,14 @@ def get_menu(
 ) -> McpRestaurantMenuResponse:
     """Get a restaurant menu, narrowed by diet, maximum dish price, or dish name."""
     with SessionLocal.begin() as session:
-        result = commerce.get_menu(
-            session,
-            restaurant_id,
-            veg_type=veg_type,
-            max_price=max_price,
-            dish_query=dish_query,
+        result = _call_commerce(
+            lambda: commerce.get_menu(
+                session,
+                restaurant_id,
+                veg_type=veg_type,
+                max_price=max_price,
+                dish_query=dish_query,
+            )
         )
     return McpRestaurantMenuResponse.model_validate(result)
 
@@ -112,13 +126,15 @@ def add_to_cart(
     """Add a dish or remove its entire line; adding checks diet, allergens, and budget."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.add_to_cart(
-            session,
-            user_id,
-            dish_id,
-            quantity,
-            max_total=max_total,
-            remove=remove,
+        result = _call_commerce(
+            lambda: commerce.add_to_cart(
+                session,
+                user_id,
+                dish_id,
+                quantity,
+                max_total=max_total,
+                remove=remove,
+            )
         )
     return CartResponse.model_validate(result)
 
@@ -127,7 +143,7 @@ def view_cart() -> CartResponse:
     """View the authenticated user's active cart."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.view_cart(session, user_id)
+        result = _call_commerce(lambda: commerce.view_cart(session, user_id))
     return CartResponse.model_validate(result)
 
 
@@ -137,10 +153,12 @@ def preview_order(
     """Validate and preview the authenticated user's cart; returns a one-use confirmation id."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.preview_order(
-            session,
-            user_id,
-            max_total=max_total,
+        result = _call_commerce(
+            lambda: commerce.preview_order(
+                session,
+                user_id,
+                max_total=max_total,
+            )
         )
     return OrderPreviewResponse.model_validate(result)
 
@@ -153,12 +171,14 @@ def place_order(
     """Place an order after preview confirmation; over ₹2,000 requires a later second call."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.place_order(
-            session,
-            user_id,
-            confirmation_id,
-            user_confirmed=user_confirmed,
-            high_value_confirmed=high_value_confirmed,
+        result = _call_commerce(
+            lambda: commerce.place_order(
+                session,
+                user_id,
+                confirmation_id,
+                user_confirmed=user_confirmed,
+                high_value_confirmed=high_value_confirmed,
+            )
         )
     if result["status"] == "AWAITING_HIGH_VALUE_CONFIRMATION":
         return HighValueConfirmationRequiredResponse.model_validate(result)
@@ -169,7 +189,9 @@ def track_order(order_id: Annotated[str, Field(min_length=1)]) -> OrderResponse:
     """Track an order owned by the authenticated user."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.track_order(session, user_id, order_id)
+        result = _call_commerce(
+            lambda: commerce.track_order(session, user_id, order_id)
+        )
     return OrderResponse.model_validate(result)
 
 
@@ -177,7 +199,9 @@ def cancel_order(order_id: Annotated[str, Field(min_length=1)]) -> OrderResponse
     """Cancel an eligible order owned by the authenticated user."""
     user_id = _current_user_id()
     with SessionLocal.begin() as session:
-        result = commerce.cancel_order(session, user_id, order_id)
+        result = _call_commerce(
+            lambda: commerce.cancel_order(session, user_id, order_id)
+        )
     return OrderResponse.model_validate(result)
 
 

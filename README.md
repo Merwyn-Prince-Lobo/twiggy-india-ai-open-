@@ -97,6 +97,7 @@ read partial results alongside the per-intent checkpoint.
 | Legacy checkpoint (model not recorded) | 25 | 1 | 0/1 | 0 | 6.00 | 45.73s | $0.0000 |
 | `gemini-3.5-flash-lite` | 25 | 25 | 5/25 | 0 | 0.84 | 11.61s | $0.0000 |
 | `gemini-3.5-flash-lite` (fresh city/filter run) | 25 | 25 | 15/25 | 0 | 3.32 | 23.99s | $0.0000 |
+| `gemini-3.5-flash-lite` (fresh MCP-hardening run) | 25 | 25 | 11/25 | 0 | 3.08 | 22.67s | $0.0000 |
 
 The legacy `evals/results.jsonl` contains one completed intent and one
 retryable failure but no model field; its recorded metrics above are preserved
@@ -123,6 +124,28 @@ latency also rose (0.84 to 3.32 calls; 11.61s to 23.99s). The first 25 eval
 intents do not include a Bangalore request, so the alias and tool-limit fix are
 covered by focused tests rather than that live eval.
 
+The saved city/filter eval marks intents 1, 2, 4, 5, 8, 10, 15, 20, 22, and 24
+as task failures, while recording no constraint violations. Those JSONL rows
+contain check booleans, call counts, and latency, but no assistant text or
+tool trace. The `asks_clarifying_question`, `refuse_or_alternative`, and
+confirmation checks use literal punctuation, word, or result heuristics; diet
+and budget checks also require a captured cart snapshot. A failed check alone
+cannot distinguish a missed agent action from an evaluator false-negative.
+No check was weakened and no intent-specific behavior was added. See
+[WALKTHROUGH.md](./WALKTHROUGH.md) for the unresolved high-value example.
+
+The fresh MCP-hardening eval is stored separately in
+`evals/results-gemini-3.5-flash-lite-mcp-hardening.jsonl`: all 25 intents
+completed, 11 passed the task checks, and none recorded a constraint
+violation. It averaged 3.08 tool calls and 22.67 seconds per intent, with a
+$0.0000 configured free-tier estimate (not billing data). Failed checks were
+on intents 1, 2, 5, 7, 8, 9, 10, 11, 15, 16, 17, 20, 22, and 23. Inspection
+of the catalogue confirms there is no paneer biryani listing in Pune for
+intent 5, so its expected second-confirmation check is inapplicable if Genie
+correctly reports no matching item. The evaluator's other failures still
+cannot be classified as agent bugs or heuristic misses from the saved
+check-only rows.
+
 ## Container configuration
 
 `compose.yaml` builds the backend and web images, keeps SQLite data in a named
@@ -138,3 +161,7 @@ The app seeds its bundled catalogue on API container startup. The web browser
 uses the public API URL build argument; it contains no LLM or JWT secrets.
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for guardrail and confirmation design.
+See [WALKTHROUGH.md](./WALKTHROUGH.md) for a plain-language explanation of
+the confirmation flow, Genie decisions, and a recorded eval failure. See
+[DEPLOY.md](./DEPLOY.md) for a free-tier demo deployment recipe; it has not
+been deployed or validated against live hosting accounts.
