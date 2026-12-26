@@ -45,10 +45,18 @@ class FakeLanguageModel:
 
 
 class FakeToolSession(ToolSession):
-    def __init__(self, subtotal: int) -> None:
+    def __init__(
+        self,
+        subtotal: int,
+        *,
+        cart_items: list[dict[str, Any]] | None = None,
+        menu_dishes: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.subtotal = subtotal
         self.restaurant_name = "Sample Kitchen"
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.cart_items = list(cart_items or [])
+        self.menu_dishes = list(menu_dishes or [])
         self.tools = [
             ToolDefinition(name, name, {"type": "object", "properties": {}})
             for name in (
@@ -69,24 +77,39 @@ class FakeToolSession(ToolSession):
         if name == "search_restaurants":
             return {"restaurants": [{"name": self.restaurant_name}]}
         if name == "get_menu":
-            return {"restaurant": {"name": self.restaurant_name}, "dishes": []}
+            return {
+                "restaurant": {"name": self.restaurant_name},
+                "dishes": self.menu_dishes,
+            }
         if name == "add_to_cart":
             if (
                 "max_total" in arguments
                 and self.subtotal > arguments["max_total"]
             ):
                 return {"error": "Cart would exceed the requested maximum total"}
+            dish_id = arguments["dish_id"]
+            if arguments.get("remove") is True:
+                self.cart_items = [
+                    item
+                    for item in self.cart_items
+                    if item["dish_id"] != dish_id
+                ]
+                return {
+                    "items": list(self.cart_items),
+                    "subtotal": self.subtotal if self.cart_items else 0,
+                }
             quantity = arguments.get("quantity", 1)
+            self.cart_items.append(
+                {
+                    "dish_id": dish_id,
+                    "name": "Test Dish",
+                    "quantity": quantity,
+                    "unit_price": self.subtotal,
+                    "line_total": self.subtotal,
+                }
+            )
             return {
-                "items": [
-                    {
-                        "dish_id": arguments["dish_id"],
-                        "name": "Test Dish",
-                        "quantity": quantity,
-                        "unit_price": self.subtotal,
-                        "line_total": self.subtotal,
-                    }
-                ],
+                "items": list(self.cart_items),
                 "subtotal": self.subtotal,
             }
         if name == "preview_order":
@@ -110,7 +133,10 @@ class FakeToolSession(ToolSession):
                 }
             return {"id": "order-1", "status": "PLACED", "total": self.subtotal}
         if name == "view_cart":
-            return {"items": [], "subtotal": 0}
+            return {
+                "items": list(self.cart_items),
+                "subtotal": self.subtotal if self.cart_items else 0,
+            }
         return {}
 
 
@@ -351,7 +377,7 @@ def test_last_tool_round_forces_text_without_more_tools(
     )
 
 
-def test_add_to_cart_result_finishes_without_view_cart_call(
+def test_add_to_cart_result_always_previews_without_view_cart_call(
     session: Session,
 ) -> None:
     user = session.query(User).one()
@@ -380,13 +406,117 @@ def test_add_to_cart_result_finishes_without_view_cart_call(
         "Add two dishes",
     )
 
-    assert [name for name, _ in tools.calls] == ["add_to_cart"]
+    assert [name for name, _ in tools.calls] == [
+        "add_to_cart",
+        "preview_order",
+    ]
     assert len(llm.messages_per_request) == 1
     assistant = next(event["content"] for event in events if event["type"] == "assistant")
-    assert "2 × Test Dish" in assistant
+    assert "Order preview" in assistant
     assert "₹500" in assistant
     assert "add_to_cart with remove=true" in llm.system_instructions[0]
+    assert "always call" in llm.system_instructions[0]
+    assert any(
+        event["type"] == "tool_call" and event["name"] == "preview_order"
+        for event in events
+    )
     assert events[-1] == {"type": "done"}
+
+
+@pytest.mark.parametrize("message", ["make it two", "something nice"])
+def test_empty_cart_vague_request_asks_one_clarifying_question(
+    session: Session,
+    message: str,
+) -> None:
+    user = session.query(User).one()
+    llm = FakeLanguageModel([])
+
+    class TransactionCheckingToolSession(FakeToolSession):
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any],
+        ) -> Any:
+            if name == "view_cart":
+                assert not session.in_transaction()
+            return await super().call_tool(name, arguments)
+
+    tools = TransactionCheckingToolSession(subtotal=300)
+
+    events = _collect(
+        GenieAgent(llm, FakeToolSessionFactory(tools)),
+        session,
+        user,
+        message,
+    )
+
+    assert [name for name, _ in tools.calls] == ["view_cart"]
+    assert llm.messages_per_request == []
+    assistant_messages = [
+        event["content"] for event in events if event["type"] == "assistant"
+    ]
+    assert assistant_messages == ["Which dish would you like?"]
+    assert assistant_messages[0].count("?") == 1
+
+
+def test_clear_chicken_biryani_for_two_searches_adds_and_previews(
+    session: Session,
+) -> None:
+    user = session.query(User).one()
+    llm = FakeLanguageModel(
+        [
+            [
+                ModelChunk(
+                    tool_calls=(
+                        ToolCall(
+                            "restaurant-search",
+                            "search_restaurants",
+                            {
+                                "city": "Bengaluru",
+                                "dish_query": "chicken biryani",
+                            },
+                        ),
+                        ToolCall(
+                            "menu-lookup",
+                            "get_menu",
+                            {
+                                "restaurant_id": "R0001",
+                                "dish_query": "chicken biryani",
+                            },
+                        ),
+                        ToolCall(
+                            "add-biryani",
+                            "add_to_cart",
+                            {"dish_id": "D0001", "quantity": 2},
+                        ),
+                    )
+                )
+            ]
+        ]
+    )
+    tools = FakeToolSession(subtotal=600)
+
+    events = _collect(
+        GenieAgent(llm, FakeToolSessionFactory(tools)),
+        session,
+        user,
+        "chicken biryani for two",
+    )
+
+    assert [name for name, _ in tools.calls] == [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order",
+    ]
+    assert tools.calls[2][1]["quantity"] == 2
+    assert not any(
+        event["type"] == "assistant" and "?" in event["content"]
+        for event in events
+    )
+    assistant = next(event["content"] for event in events if event["type"] == "assistant")
+    assert "Order preview" in assistant
+    assert "₹600" in assistant
 
 
 def test_genie_continues_after_remove_to_add_swap_replacement(
@@ -410,6 +540,19 @@ def test_genie_continues_after_remove_to_add_swap_replacement(
                 ModelChunk(
                     tool_calls=(
                         ToolCall(
+                            "search-less-spicy",
+                            "search_restaurants",
+                            {"city": "Bengaluru", "dish_query": "paneer"},
+                        ),
+                        ToolCall(
+                            "menu-less-spicy",
+                            "get_menu",
+                            {
+                                "restaurant_id": "R0001",
+                                "dish_query": "paneer",
+                            },
+                        ),
+                        ToolCall(
                             "add-new",
                             "add_to_cart",
                             {"dish_id": "D0002", "quantity": 1},
@@ -419,23 +562,50 @@ def test_genie_continues_after_remove_to_add_swap_replacement(
             ],
         ]
     )
-    tools = FakeToolSession(subtotal=300)
+    tools = FakeToolSession(
+        subtotal=300,
+        cart_items=[
+            {
+                "dish_id": "D0001",
+                "name": "Paneer dish",
+                "quantity": 1,
+                "unit_price": 300,
+                "line_total": 300,
+            }
+        ],
+        menu_dishes=[
+            {
+                "dish_id": "D0002",
+                "name": "Mild paneer dish",
+                "spice_level": 1,
+            }
+        ],
+    )
 
     events = _collect(
         GenieAgent(llm, FakeToolSessionFactory(tools)),
         session,
         user,
-        "Swap the dish for another option",
+        "Swap the paneer for something less spicy",
     )
 
-    assert [arguments for _, arguments in tools.calls] == [
+    assert [name for name, _ in tools.calls] == [
+        "view_cart",
+        "add_to_cart",
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order",
+    ]
+    assert [arguments for name, arguments in tools.calls if name == "add_to_cart"] == [
         {"dish_id": "D0001", "remove": True},
         {"dish_id": "D0002", "quantity": 1},
     ]
     assert len(llm.messages_per_request) == 2
     assert events[-1] == {"type": "done"}
+    assert "Paneer dish" in llm.system_instructions[0]
     assert any(
-        "D0002" in str(event.get("result"))
+        "spice_level" in str(event.get("result"))
         for event in events
         if event["type"] == "tool_result"
     )
@@ -698,5 +868,9 @@ def test_request_budget_survives_a_later_cart_edit(session: Session) -> None:
     conversation_id = first_turn[0]["conversation_id"]
     _collect(agent, session, user, "Make it two", conversation_id)
 
-    assert [arguments["max_total"] for _, arguments in tools.calls] == [300, 300]
+    assert [
+        arguments["max_total"]
+        for name, arguments in tools.calls
+        if name in {"add_to_cart", "preview_order"}
+    ] == [300, 300, 300, 300]
     assert len(llm.messages_per_request) == 2

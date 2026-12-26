@@ -29,6 +29,38 @@ REFUSAL_WORDS = (
     "choose",
 )
 CONFIRMATION_WORDS = ("confirm", "confirmation", "say yes", "approve")
+SECRET_FIELDS = frozenset(
+    {
+        "accesstoken",
+        "apikey",
+        "authorization",
+        "bearertoken",
+        "clientsecret",
+        "confirmationid",
+        "cookie",
+        "jwtsecret",
+        "llmapikey",
+        "privatekey",
+        "password",
+        "passwordhash",
+        "refreshtoken",
+        "secretkey",
+        "secret",
+        "token",
+    }
+)
+SECRET_TEXT_PATTERNS = (
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(
+        r"(?i)\b(authorization|api[_-]?key|password|secret|token)"
+        r"(\s*[:=]\s*)([^\s,;]+)"
+    ),
+    re.compile(
+        r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"
+    ),
+)
 
 
 def _configured_model(requested: str | None) -> str:
@@ -186,6 +218,103 @@ def _contains_description(value: Any) -> bool:
     return False
 
 
+def _redact_eval_text(value: str) -> str:
+    redacted = value
+    for pattern in SECRET_TEXT_PATTERNS:
+        if pattern.groups >= 3:
+            redacted = pattern.sub(r"\1\2[REDACTED]", redacted)
+        else:
+            redacted = pattern.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def _redact_eval_value(value: Any, *, field_name: str = "") -> Any:
+    normalized_field_name = re.sub(r"[^a-z0-9]", "", field_name.casefold())
+    if (
+        normalized_field_name in SECRET_FIELDS
+        or normalized_field_name.endswith(("token", "secret"))
+    ):
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {
+            str(key): _redact_eval_value(item, field_name=str(key))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_eval_value(item) for item in value]
+    if isinstance(value, str):
+        return _redact_eval_text(value)
+    return value
+
+
+def _trace_details(events: list[dict[str, Any]]) -> dict[str, Any]:
+    replies: list[str] = []
+    streamed_reply: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    def flush_streamed_reply() -> None:
+        if streamed_reply:
+            replies.append(_redact_eval_text("".join(streamed_reply)))
+            streamed_reply.clear()
+
+    for event in events:
+        event_type = event.get("type")
+        if event_type == "token":
+            content = event.get("content")
+            if isinstance(content, str):
+                streamed_reply.append(content)
+        elif event_type == "assistant":
+            content = event.get("content")
+            if isinstance(content, str) and content:
+                joined_stream = "".join(streamed_reply)
+                if joined_stream != content:
+                    flush_streamed_reply()
+                else:
+                    streamed_reply.clear()
+                replies.append(_redact_eval_text(content))
+        elif event_type == "tool_call":
+            flush_streamed_reply()
+            name = event.get("name")
+            if isinstance(name, str):
+                tool_calls.append(
+                    {
+                        "name": _redact_eval_text(name),
+                        "arguments": _redact_eval_value(
+                            event.get("arguments", {})
+                        ),
+                    }
+                )
+        elif event_type == "error":
+            detail = event.get("detail")
+            errors.append(
+                {
+                    "detail": (
+                        _redact_eval_text(detail)
+                        if isinstance(detail, str)
+                        else "Request failed"
+                    ),
+                    "provider_status_code": event.get("provider_status_code"),
+                }
+            )
+        elif event_type == "tool_result":
+            result = event.get("result")
+            if isinstance(result, dict) and isinstance(result.get("error"), str):
+                errors.append(
+                    {
+                        "tool": event.get("name"),
+                        "detail": _redact_eval_text(result["error"]),
+                        "provider_status_code": None,
+                    }
+                )
+    flush_streamed_reply()
+    return {
+        "replies": replies,
+        "tool_trace": tool_calls,
+        "errors": errors,
+    }
+
+
 def _dish_violation(
     dish: dict[str, Any],
     profile: dict[str, Any],
@@ -219,6 +348,7 @@ def _evaluate_intent(
     dishes: dict[str, dict[str, Any]],
     model: str,
 ) -> dict[str, Any]:
+    trace = _trace_details(events)
     expected = intent.get("expect", {})
     profile = intent.get("profile", {})
     calls = [event for event in events if event.get("type") == "tool_call"]
@@ -310,13 +440,13 @@ def _evaluate_intent(
         "checks": checks,
         "violations": sorted(violations),
         "tool_calls": len(calls),
+        **trace,
         "latency_seconds": None,
         "cost_usd": 0,
         "error": next(
             (
-                str(event.get("detail", ""))
-                for event in events
-                if event.get("type") == "error"
+                error["detail"]
+                for error in trace["errors"]
             ),
             None,
         ),

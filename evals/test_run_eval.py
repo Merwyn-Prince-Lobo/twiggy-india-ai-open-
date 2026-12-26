@@ -126,6 +126,78 @@ def test_daily_limit_stops_eval_and_writes_model_checkpoint(
     assert records[0]["status"] == "daily_limit"
 
 
+def test_eval_result_saves_replies_tools_arguments_and_redacts_secrets() -> None:
+    events = [
+        {"type": "token", "content": "I found"},
+        {
+            "type": "tool_call",
+            "name": "search_restaurants",
+            "arguments": {
+                "dish_query": "chicken biryani",
+                "confirmation_id": "private-confirmation",
+                "api_key": "private-api-key",
+            },
+        },
+        {
+            "type": "tool_result",
+            "name": "add_to_cart",
+            "result": {"error": "Authorization: Bearer private-token"},
+        },
+        {"type": "assistant", "content": "I found a restaurant."},
+        {"type": "error", "detail": "provider token=private-provider-token"},
+    ]
+
+    trace = run_eval._trace_details(events)
+
+    assert trace["replies"] == ["I found", "I found a restaurant."]
+    assert trace["tool_trace"] == [
+        {
+            "name": "search_restaurants",
+            "arguments": {
+                "dish_query": "chicken biryani",
+                "confirmation_id": "[REDACTED]",
+                "api_key": "[REDACTED]",
+            },
+        }
+    ]
+    assert trace["errors"] == [
+        {
+            "tool": "add_to_cart",
+            "detail": "Authorization: [REDACTED]",
+            "provider_status_code": None,
+        },
+        {
+            "detail": "provider token=[REDACTED]",
+            "provider_status_code": None,
+        },
+    ]
+
+
+def test_eval_record_keeps_tool_count_separate_from_tool_trace() -> None:
+    result = run_eval._evaluate_intent(
+        {"id": 7, "profile": {}, "expect": {}},
+        [
+            {"type": "assistant", "content": "Searching now."},
+            {
+                "type": "tool_call",
+                "name": "search_restaurants",
+                "arguments": {"city": "Bengaluru"},
+            },
+        ],
+        {},
+        model="test-model",
+    )
+
+    assert result["tool_calls"] == 1
+    assert result["tool_trace"] == [
+        {
+            "name": "search_restaurants",
+            "arguments": {"city": "Bengaluru"},
+        }
+    ]
+    assert result["replies"] == ["Searching now."]
+
+
 def test_eval_cli_documents_default_request_rate(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

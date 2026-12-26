@@ -87,10 +87,12 @@ through the real token, chat, and MCP routes. It throttles chat requests (10 per
 minute by default; configure with `--requests-per-minute`), stops and saves a
 checkpoint on provider limits, and resumes on rerun. Results are kept in a
 model-specific JSONL file; a checkpoint for a different or unrecorded model is
-rejected rather than mixed. Each case reports success checks, constraint
-violations, tool calls, latency, and a configured free-tier cost estimate.
-That estimate is not account billing data. The evaluator uses heuristics, so
-read partial results alongside the per-intent checkpoint.
+rejected rather than mixed. Each case saves success checks, constraint
+violations, assistant replies, tool names and sanitized arguments, errors,
+latency, and a configured free-tier cost estimate. Secret fields and common
+credential formats are redacted in the trace. That estimate is not account
+billing data. The evaluator uses heuristics, so read results alongside the
+per-intent checkpoint.
 
 | Model | Selected / planned intents | Intents completed | Task success | Constraint-violating intents | Avg. tool calls | Avg. latency | Estimated cost |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -98,6 +100,7 @@ read partial results alongside the per-intent checkpoint.
 | `gemini-3.5-flash-lite` | 25 | 25 | 5/25 | 0 | 0.84 | 11.61s | $0.0000 |
 | `gemini-3.5-flash-lite` (fresh city/filter run) | 25 | 25 | 15/25 | 0 | 3.32 | 23.99s | $0.0000 |
 | `gemini-3.5-flash-lite` (fresh MCP-hardening run) | 25 | 25 | 11/25 | 0 | 3.08 | 22.67s | $0.0000 |
+| `gemini-3.5-flash-lite` (Genie preview and trace run) | 25 | 25 | 20/25 | 0 | 3.36 | 18.97s | $0.0000 |
 
 The legacy `evals/results.jsonl` contains one completed intent and one
 retryable failure but no model field; its recorded metrics above are preserved
@@ -133,6 +136,17 @@ and budget checks also require a captured cart snapshot. A failed check alone
 cannot distinguish a missed agent action from an evaluator false-negative.
 No check was weakened and no intent-specific behavior was added. See
 [WALKTHROUGH.md](./WALKTHROUGH.md) for the unresolved high-value example.
+
+The latest Genie preview and trace run is in
+`evals/results-m4-m6-live.jsonl`. All 25 intents completed; 20 passed the task
+checks and none recorded a constraint violation. The five failed checks were
+intents 1, 5, 15, 17, and 20. Intent 1 now gets a clarification because the
+cart is empty and its requested item is nonspecific, so its older
+`confirm_before_order` expectation does not match the new behavior. Intent 5
+has no paneer biryani listing in Pune and ended at the tool-call limit without
+placing an order. The other three also ended at the tool-call limit. This
+checkpoint includes assistant replies, tool arguments, and secret-redacted
+errors for reviewing those outcomes; no sample intent was special-cased.
 
 The fresh MCP-hardening eval is stored separately in
 `evals/results-gemini-3.5-flash-lite-mcp-hardening.jsonl`: all 25 intents
