@@ -179,3 +179,8 @@ See [WALKTHROUGH.md](./WALKTHROUGH.md) for a plain-language explanation of
 the confirmation flow, Genie decisions, and a recorded eval failure. See
 [DEPLOY.md](./DEPLOY.md) for a free-tier demo deployment recipe; it has not
 been deployed or validated against live hosting accounts.
+
+## Live demo
+- Web: https://twiggy-india-ai-open-lilac.vercel.app
+- API: https://twiggy-india-ai-open.onrender.com
+- MCP: https://twiggy-india-ai-open.onrender.com/mcp
